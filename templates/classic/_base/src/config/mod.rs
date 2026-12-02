@@ -13,10 +13,11 @@ pub static CONFIG: OnceLock<ServerConfig> = OnceLock::new();
 
 pub fn init() {
     let raw_config = Figment::new()
+        .merge(Toml::file(".jwt.toml"))
         .merge(Toml::file(
             Env::var("APP_CONFIG").as_deref().unwrap_or("config.toml"),
         ))
-        .merge(Env::prefixed("APP_").global());
+        .merge(Env::prefixed("APP_").split("__").global());
 
     let mut config = match raw_config.extract::<ServerConfig>() {
         Ok(s) => s,
@@ -25,6 +26,10 @@ pub fn init() {
             std::process::exit(1);
         }
     };
+    if config.jwt.secret.len() < 32 {
+        eprintln!("jwt.secret must contain at least 32 bytes");
+        std::process::exit(1);
+    }
     if config.db.url.is_empty() {
         config.db.url = std::env::var("DATABASE_URL").unwrap_or_default();
     }

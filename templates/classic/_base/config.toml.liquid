@@ -17,7 +17,7 @@ database = "{{project_name}}"
 {%- endif %}
 
 [jwt]
-secret = "yoursecret"
+# Local signing key: .jwt.toml. Set APP_JWT__SECRET in a deployment.
 expiry = 3600
 
 [log]

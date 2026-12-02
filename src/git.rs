@@ -13,7 +13,6 @@ pub fn init_repository(dir: &Path) -> Result<()> {
         // See: https://github.com/libgit2/libgit2/issues/5130
         utils::create_dir_all(dir)?;
         git2::Repository::init(dir)?;
-        write_ignore_file(dir)?;
     }
     Ok(())
 }
@@ -21,7 +20,7 @@ pub fn init_repository(dir: &Path) -> Result<()> {
 pub fn write_ignore_file(project_path: &Path) -> Result<()> {
     let fp_ignore = project_path.join(".gitignore");
     let mut fp_ignore_file = File::create(fp_ignore)?;
-    fp_ignore_file.write_all(b"/target\n/migration/target")?;
+    fp_ignore_file.write_all(b"/target\n/migration/target\n/.jwt.toml\n")?;
     Ok(())
 }
 
@@ -50,7 +49,7 @@ mod tests {
 
         let ignore_contents =
             fs::read_to_string(project_path.join(".gitignore")).expect(".gitignore should exist");
-        assert_eq!(ignore_contents, "/target\n/migration/target");
+        assert_eq!(ignore_contents, "/target\n/migration/target\n/.jwt.toml\n");
 
         fs::remove_dir_all(&project_path).expect("temp project directory should be removed");
     }
