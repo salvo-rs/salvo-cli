@@ -55,7 +55,7 @@ pub async fn create_user(idata: JsonBody<CreateInData>) -> JsonResult<SafeUser> 
     let _ = sqlx::query!(
         r#"
             INSERT INTO users (id, username, password)
-            VALUES ($1, $2, $3)
+            VALUES ({{ bind_1 }}, {{ bind_2 }}, {{ bind_3 }})
             "#,
         id,
         username,
@@ -86,8 +86,8 @@ pub async fn update_user(
     let _ = sqlx::query!(
         r#"
             UPDATE users
-            SET username = $1, password = $2
-            WHERE id = $3
+            SET username = {{ bind_1 }}, password = {{ bind_2 }}
+            WHERE id = {{ bind_3 }}
             "#,
         username,
         password,
@@ -108,7 +108,7 @@ pub async fn delete_user(user_id: PathParam<String>) -> EmptyResult {
     sqlx::query!(
         r#"
             DELETE FROM users
-            WHERE id = $1
+            WHERE id = {{ bind_1 }}
             "#,
         user_id,
     )
@@ -148,8 +148,8 @@ pub async fn list_users(query: &mut Request, depot: &mut Depot) -> JsonResult<Us
     
     let total = sqlx::query_scalar!(
         r#"
-        SELECT COUNT(*) as "count!: i64" FROM users
-        WHERE username LIKE $1
+        SELECT COUNT(*) as {% if db_type == "mysql" %}`count!: i64`{% else %}"count!: i64"{% endif %} FROM users
+        WHERE username LIKE {{ bind_1 }}
         "#,
         like_pattern
     )
@@ -160,8 +160,8 @@ pub async fn list_users(query: &mut Request, depot: &mut Depot) -> JsonResult<Us
         SafeUser,
         r#"
         SELECT id, username FROM users
-        WHERE username LIKE $1
-        LIMIT $2 OFFSET $3
+        WHERE username LIKE {{ bind_1 }}
+        LIMIT {{ bind_2 }} OFFSET {{ bind_3 }}
         "#,
         like_pattern,
         query.page_size,

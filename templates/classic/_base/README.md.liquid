@@ -19,7 +19,7 @@ cargo test
 ## sqlx_cli
 {{ sqlx_cli }} https://github.com/launchbadge/sqlx/blob/main/sqlx-cli/README.md
 ## {{ initialization }}
-{%- if db_lib == "sqlx" %}
+{%- if db_type == "sqlite" %}
 {{ seleted_sqlite }}
 {%- else %}
 - {{ initialization_sqlx_cli_not_sqlite }}
@@ -30,9 +30,7 @@ cargo test
 ## seaorm_cli
 {{ seaorm_cli_website }}
 ## {{ initialization }}
-{%- endif %}
-{%- if db_lib == "seaorm" %}
-{%- if db_lib == "sqlx" %}
+{%- if db_type == "sqlite" %}
 {{ seleted_sqlite }}
 {%- else %}
 - {{ initialization_seaorm_cli_not_sqlite }}
@@ -43,7 +41,7 @@ cargo test
 ## diesel_cli
 {{ diesel_cli_website }}
 ## {{ initialization }}
-{%- if db_lib == "sqlite" %}
+{%- if db_type == "sqlite" %}
 {{ seleted_sqlite }}
 {%- else %}
 - {{ initialization_diesel_cli_not_sqlite }}
@@ -52,7 +50,7 @@ cargo test
 {%- if db_lib == "rbatis" %}
 {{ rbatis_website }}
 ## {{ initialization }}
-{%- if db_lib == "sqlite" %}
+{%- if db_type == "sqlite" %}
 {{ seleted_sqlite }}
 {%- else %}
 - {{ initialization_rbatis_cli_not_sqlite }}
