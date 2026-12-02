@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{lang}}">
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
@@ -18,44 +18,47 @@
         currentPage: 1,
         pageSize: 10,
         searchUsername: '',
-        fetchData() {
+        listState: 'loading',
+        requestId: 0,
+        async fetchData() {
+          const id = ++this.requestId;
+          this.listState = 'loading';
           const params = new URLSearchParams({
-            page: this.currentPage,
-            size: this.pageSize,
+            current_page: this.currentPage,
+            page_size: this.pageSize,
             username: this.searchUsername
           });
-          fetch(`/api/users?${params.toString()}`)
-            .then((response) => {
-              if (!response.ok) {
-                throw new Error("Network response was not ok");
-              }
-              return response.json();
-            })
-            .then((data) => {
-              this.users = data.data;
-              this.total = data.total;
-            })
-            .catch((error) => {
-              console.error(
-                "There has been a problem with your fetch operation:",
-                error
-              );
-            });
+          try {
+            const response = await fetch(`/api/users?${params}`);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            if (id !== this.requestId) return;
+            const lastPage = Math.max(1, Math.ceil(data.total / this.pageSize));
+            if (this.currentPage > lastPage) {
+              this.currentPage = lastPage;
+              return this.fetchData();
+            }
+            this.users = data.data;
+            this.total = data.total;
+            this.listState = 'ready';
+          } catch {
+            if (id === this.requestId) this.listState = 'error';
+          }
         },
         search() {
           this.currentPage = 1;
-          this.fetchData();
+          return this.fetchData();
         },
         prevPage() {
           if (this.currentPage > 1) {
             this.currentPage--;
-            this.fetchData();
+            return this.fetchData();
           }
         },
         nextPage() {
           if (this.currentPage < Math.ceil(this.total / this.pageSize)) {
             this.currentPage++;
-            this.fetchData();
+            return this.fetchData();
           }
         },
         addUser() {
