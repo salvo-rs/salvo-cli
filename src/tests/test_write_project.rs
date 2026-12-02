@@ -28,6 +28,42 @@ mod tests {
     }
 
     #[test]
+    fn generated_projects_have_independent_private_jwt_keys() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let mut keys = Vec::new();
+        for name in ["jwt_first", "jwt_second"] {
+            let path = render_project(
+                name.to_owned(),
+                "en",
+                Selected {
+                    db_type: DbType::Sqlite,
+                    db_lib: DbLib::Sqlx,
+                },
+            );
+            let private = fs::read_to_string(format!("{path}/.jwt.toml")).unwrap();
+            let key = private
+                .lines()
+                .nth(1)
+                .unwrap()
+                .strip_prefix("secret = \"")
+                .unwrap()
+                .strip_suffix('"')
+                .unwrap();
+            keys.push(URL_SAFE_NO_PAD.decode(key).unwrap());
+            let config = fs::read_to_string(format!("{path}/config.toml")).unwrap();
+            assert!(!config.contains(key));
+            let repo = git2::Repository::init(&path).unwrap();
+            assert!(repo.status_should_ignore(Path::new(".jwt.toml")).unwrap());
+            drop(repo);
+            cleanup(&path);
+        }
+        assert!(keys.iter().all(|key| key.len() == 32));
+        assert!(keys[0] != keys[1]);
+    }
+
+    #[test]
     fn test_write_project_all_combinations() {
         // let db_types = [DbType::Sqlite, DbType::Mysql, DbType::Postgres, DbType::Mssql];
         let db_types = [DbType::Sqlite, DbType::Mongodb];

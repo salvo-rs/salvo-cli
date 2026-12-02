@@ -1432,8 +1432,10 @@ version = "0.3.0"
 dependencies = [
  "ansi_term",
  "anyhow",
+ "base64",
  "clap",
  "dialoguer",
+ "getrandom",
  "git2",
  "itertools 0.14.0",
  "liquid",

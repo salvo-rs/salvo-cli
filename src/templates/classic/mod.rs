@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Result;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use liquid::model::Object;
 use rust_i18n::t;
 
@@ -143,6 +145,22 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
         }
     }
 
+    git::write_ignore_file(project_path)?;
+    write_jwt_key(project_path)
+}
+
+fn write_jwt_key(project_path: &Path) -> Result<()> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(project_path.join(".jwt.toml"))?;
+    writeln!(file, "[jwt]\nsecret = \"{}\"", URL_SAFE_NO_PAD.encode(key))?;
     Ok(())
 }
 
