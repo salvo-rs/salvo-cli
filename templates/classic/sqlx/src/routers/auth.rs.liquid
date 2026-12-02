@@ -52,7 +52,7 @@ pub async fn post_login(
         User,
         r#"
             SELECT id, username, password FROM users
-            WHERE username = $1
+            WHERE username = {{ bind_1 }}
             "#,
         idata.username
     )

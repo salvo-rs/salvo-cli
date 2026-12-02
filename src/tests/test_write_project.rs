@@ -127,4 +127,56 @@ mod tests {
             cleanup(&path_str);
         }
     }
+
+    #[test]
+    fn initialization_instructions_match_the_database() {
+        for db_lib in [DbLib::Sqlx, DbLib::SeaOrm, DbLib::Diesel, DbLib::Rbatis] {
+            for db_type in [DbType::Sqlite, DbType::Postgres, DbType::Mysql] {
+                let path = render_project(
+                    format!("setup_{db_lib}_{db_type}"),
+                    "en",
+                    Selected { db_type, db_lib },
+                );
+                let readme = fs::read_to_string(format!("{path}/README.md")).unwrap();
+                let sqlite_message = rust_i18n::t!("seleted_sqlite");
+                assert_eq!(
+                    readme.contains(sqlite_message.as_ref()),
+                    db_type == DbType::Sqlite
+                );
+                cleanup(&path);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires sqlx-cli and a disposable MySQL database at SALVO_CLI_TEST_MYSQL_URL"]
+    fn generated_mysql_project_migrates_and_compiles() {
+        use std::process::Command;
+
+        let url = std::env::var("SALVO_CLI_TEST_MYSQL_URL").unwrap();
+        let path = render_project(
+            "mysql_scaffold_contract".into(),
+            "en",
+            Selected {
+                db_type: DbType::Mysql,
+                db_lib: DbLib::Sqlx,
+            },
+        );
+        for (program, args) in [
+            ("sqlx", &["migrate", "run"][..]),
+            ("cargo", &["check", "--all-targets"][..]),
+        ] {
+            let status = Command::new(program)
+                .args(args)
+                .current_dir(&path)
+                .env("DATABASE_URL", &url)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "{program} failed on the generated MySQL project"
+            );
+        }
+        cleanup(&path);
+    }
 }

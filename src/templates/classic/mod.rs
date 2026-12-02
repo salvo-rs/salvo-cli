@@ -34,12 +34,20 @@ pub fn generate(proj: &Project) -> Result<()> {
 }
 
 pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Project) -> Result<()> {
+    let [bind_1, bind_2, bind_3] = if selected.db_type == selection::DbType::Mysql {
+        ["?", "?", "?"]
+    } else {
+        ["$1", "$2", "$3"]
+    };
     let db_lib = selected.db_lib.to_string();
     let db_type = selected.db_type.to_string();
     let data = liquid::object!({
         "project_name": proj.name,
         "db_type":db_type,
         "db_lib":db_lib,
+        "bind_1": bind_1,
+        "bind_2": bind_2,
+        "bind_3": bind_3,
         "main_log_message":t!("main_log_message"),
         "config_error_no_exits":t!("config_error_no_exits"),
         "config_error_read":t!("config_error_read"),

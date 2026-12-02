@@ -29,6 +29,30 @@ on:
       - '.github/workflows/**'
 
 jobs:
+  mysql-template:
+    name: Generated SQLx MySQL project
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: scaffold_test
+          MYSQL_USER: scaffold
+          MYSQL_PASSWORD: scaffold_test
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features mysql,rustls
+      - run: cargo test --locked generated_mysql_project_migrates_and_compiles -- --ignored --nocapture
+        env:
+          SALVO_CLI_TEST_MYSQL_URL: mysql://scaffold:scaffold_test@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/scaffold_test
+
   typos:
     name: Typos
     runs-on: ubuntu-latest
