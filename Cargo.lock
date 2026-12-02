@@ -1652,7 +1652,7 @@ dependencies = [
  "base64",
  "clap",
  "dialoguer",
- "getrandom",
+ "getrandom 0.2.15",
  "git2",
  "itertools 0.14.0",
  "liquid",
