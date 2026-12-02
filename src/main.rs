@@ -48,10 +48,7 @@ async fn main() -> Result<()> {
                 lang: lang.unwrap_or("en".to_string()),
             };
             updater::check_for_updates().await;
-            match project::create(&proj) {
-                Ok(_) => (),
-                Err(e) => printer::error(e.to_string()),
-            };
+            project::create(&proj)?;
         }
     }
     Ok(())
