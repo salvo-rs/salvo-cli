@@ -120,8 +120,10 @@ mod tests {
     use crate::config;
 
     #[tokio::test]
-    async fn test_hello_world() {
+    async fn generated_app_serves_requests_and_signs_tokens() {
         config::init();
+        let (token, _) = crate::hoops::jwt::get_token("test-user").unwrap();
+        assert!(crate::hoops::jwt::decode_token(&token));
 
         let service = Service::new(crate::routers::root());
 
