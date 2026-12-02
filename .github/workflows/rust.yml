@@ -12,6 +12,7 @@ on:
       - 'Cargo.lock'
       - 'locales/**'
       - 'templates/**'
+      - 'tests/*.cjs'
       - 'rustfmt.toml'
       - 'typos.toml'
       - '.github/workflows/**'
@@ -24,6 +25,7 @@ on:
       - 'Cargo.lock'
       - 'locales/**'
       - 'templates/**'
+      - 'tests/*.cjs'
       - 'rustfmt.toml'
       - 'typos.toml'
       - '.github/workflows/**'
@@ -84,5 +86,7 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
       - name: Check the package for errors
         run: cargo check --all
+      - name: Check user list behavior
+        run: node --test tests/user-list.test.cjs
       - name: Run tests
         run: cargo test --all-features -- --test-threads=1 --nocapture

@@ -36,7 +36,7 @@ pub fn generate(proj: &Project) -> Result<()> {
 pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Project) -> Result<()> {
     let db_lib = selected.db_lib.to_string();
     let db_type = selected.db_type.to_string();
-    let data = liquid::object!({
+    let mut data = liquid::object!({
         "project_name": proj.name,
         "db_type":db_type,
         "db_lib":db_lib,
@@ -118,6 +118,12 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
         "acme_support": t!("acme_support"),
         "rust_tip": t!("rust_tip").replace(r"\n", "\n"),
     });
+    data.extend(liquid::object!({
+        "users_loading": t!("users_loading"),
+        "users_load_failed": t!("users_load_failed"),
+        "users_empty": t!("users_empty"),
+        "users_retry": t!("users_retry"),
+    }));
 
     let db_lib_str = &*selected.db_lib.to_string();
     for filename in Template::iter() {

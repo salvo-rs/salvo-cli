@@ -475,6 +475,78 @@ listen_on:
   el: ακούστε στο
   da: lyt på
 
+users_loading:
+  en: Loading users…
+  zh_CN: 正在加载用户…
+  zh_TW: 正在載入使用者…
+  fr: Chargement des utilisateurs…
+  ja: ユーザーを読み込んでいます…
+  es: Cargando usuarios…
+  de: Benutzer werden geladen…
+  ru: Загрузка пользователей…
+  it: Caricamento degli utenti…
+  pt: Carregando usuários…
+  ko: 사용자 목록을 불러오는 중…
+  no: Laster inn brukere…
+  is: Sæki notendur…
+  uk: Завантаження користувачів…
+  th: กำลังโหลดผู้ใช้…
+  el: Φόρτωση χρηστών…
+  da: Indlæser brugere…
+users_load_failed:
+  en: Could not load users.
+  zh_CN: 无法加载用户列表。
+  zh_TW: 無法載入使用者列表。
+  fr: Impossible de charger les utilisateurs.
+  ja: ユーザーを読み込めませんでした。
+  es: No se pudieron cargar los usuarios.
+  de: Benutzer konnten nicht geladen werden.
+  ru: Не удалось загрузить пользователей.
+  it: Impossibile caricare gli utenti.
+  pt: Não foi possível carregar os usuários.
+  ko: 사용자 목록을 불러올 수 없습니다.
+  no: Kunne ikke laste inn brukere.
+  is: Ekki tókst að sækja notendur.
+  uk: Не вдалося завантажити користувачів.
+  th: ไม่สามารถโหลดรายชื่อผู้ใช้ได้
+  el: Δεν ήταν δυνατή η φόρτωση των χρηστών.
+  da: Kunne ikke indlæse brugere.
+users_empty:
+  en: No users found.
+  zh_CN: 没有找到用户。
+  zh_TW: 找不到使用者。
+  fr: Aucun utilisateur trouvé.
+  ja: ユーザーが見つかりません。
+  es: No se encontraron usuarios.
+  de: Keine Benutzer gefunden.
+  ru: Пользователи не найдены.
+  it: Nessun utente trovato.
+  pt: Nenhum usuário encontrado.
+  ko: 사용자를 찾을 수 없습니다.
+  no: Ingen brukere funnet.
+  is: Engir notendur fundust.
+  uk: Користувачів не знайдено.
+  th: ไม่พบผู้ใช้
+  el: Δεν βρέθηκαν χρήστες.
+  da: Ingen brugere fundet.
+users_retry:
+  en: Retry
+  zh_CN: 重试
+  zh_TW: 重試
+  fr: Réessayer
+  ja: 再試行
+  es: Reintentar
+  de: Erneut versuchen
+  ru: Повторить
+  it: Riprova
+  pt: Tentar novamente
+  ko: 다시 시도
+  no: Prøv igjen
+  is: Reyna aftur
+  uk: Спробувати ще раз
+  th: ลองอีกครั้ง
+  el: Δοκιμή ξανά
+  da: Prøv igen
 lang:
   en: en
   zh_CN: zh-cn

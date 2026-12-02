@@ -30,7 +30,15 @@
         </button>
       </div>
     </div>
-    <div class="mt-8 flow-root">
+    <div role="status" class="mt-4">
+      <template x-if="listState === 'loading'"><p>{{users_loading}}</p></template>
+      <template x-if="listState === 'error'"><p>{{users_load_failed}}</p></template>
+      <template x-if="listState === 'ready' && users.length === 0"><p>{{users_empty}}</p></template>
+    </div>
+    <template x-if="listState === 'error'">
+      <button type="button" @click="fetchData()" class="mt-2 underline">{{users_retry}}</button>
+    </template>
+    <div x-show="listState === 'ready' && users.length > 0" style="display: none" class="mt-8 flow-root">
       <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
         <div class="inline-block min-w-full py-2 align-middle sm:px-6 lg:px-8">
           <table class="min-w-full divide-y divide-gray-300 rounded-lg">
@@ -76,7 +84,7 @@
         </div>
       </div>
     </div>
-    <div class="mt-4 flex items-center justify-between">
+    <div x-show="listState === 'ready' && total > 0" style="display: none" class="mt-4 flex items-center justify-between">
       <div class="text-sm text-gray-700">
         <span x-text="'{{total_records}}'.replace('%{count}', total)"></span>
       </div>
