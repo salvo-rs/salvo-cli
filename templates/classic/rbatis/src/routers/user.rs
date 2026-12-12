@@ -1,6 +1,6 @@
+use askama::Template;
 use rbatis::plugin::page::PageRequest;
 use rbs::value;
-use rinja::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use validator::Validate;
 
 use crate::hoops::jwt;
 use crate::models::{SafeUser, User};
-use crate::{db, empty_ok, json_ok, utils, AppResult, EmptyResult, JsonResult};
+use crate::{AppResult, EmptyResult, JsonResult, db, empty_ok, json_ok, utils};
 
 #[derive(Template)]
 #[template(path = "user_list_page.html")]
@@ -54,7 +54,7 @@ pub async fn create_user(idata: JsonBody<CreateInData>) -> JsonResult<SafeUser> 
     let CreateInData { username, password } = idata.into_inner();
     let rb = db::engine();
 
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let user = User {
         id: id.clone(),
         username: username.clone(),
@@ -63,10 +63,7 @@ pub async fn create_user(idata: JsonBody<CreateInData>) -> JsonResult<SafeUser> 
 
     User::insert(rb, &user).await.map_err(anyhow::Error::from)?;
 
-    json_ok(SafeUser {
-        id: id,
-        username: username,
-    })
+    json_ok(SafeUser { id, username })
 }
 
 #[derive(Deserialize, Debug, Validate, ToSchema)]

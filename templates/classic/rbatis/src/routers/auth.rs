@@ -1,14 +1,14 @@
 use anyhow::Result;
+use askama::Template;
 use cookie::Cookie;
 use rbs::value;
-use rinja::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hoops::jwt;
 use crate::models::User;
-use crate::{db, json_ok, utils, JsonResult};
+use crate::{JsonResult, db, json_ok, utils};
 
 #[derive(Template)]
 #[template(path = "login.html")]

@@ -109,7 +109,7 @@ mod tests {
             let path_str = render_project(format!("test_{db_type}_{db_lib}"), "zh", choice);
 
             let output = std::process::Command::new("cargo")
-                .arg("check")
+                .arg("test")
                 .current_dir(&path_str)
                 .output()
                 .expect("failed to execute process");
@@ -118,7 +118,7 @@ mod tests {
                     "Failed on combination: db_type={:?}, db_lib={:?}",
                     db_type, db_lib
                 );
-                eprintln!("Output: {:?}", output);
+                eprintln!("{}", String::from_utf8_lossy(&output.stderr));
                 panic!();
             }
 

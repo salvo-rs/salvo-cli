@@ -1,5 +1,5 @@
 use diesel::prelude::*;
-use rinja::Template;
+use askama::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ pub async fn create_user(idata: JsonBody<CreateInData>) -> JsonResult<SafeUser> 
     let CreateInData { username, password } = idata.into_inner();
     let conn = &mut db::connect()?;
     let user = User {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         username,
         password: utils::hash_password(&password)?,
     };

@@ -118,7 +118,7 @@ cargo install --force salvo-cli
 
 ## License
 
-This project is licensed under the MIT OR Apache-2.0 License.
+This project is licensed under the Apache-2.0 License.
 
 ## Contributing
 
