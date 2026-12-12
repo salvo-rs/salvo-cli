@@ -4,7 +4,6 @@ use std::process::Command;
 fn existing_destination_reports_an_error_to_the_caller() {
     let output = Command::new(env!("CARGO_BIN_EXE_salvo"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("SALVO_SKIP_UPDATE_CHECK", "1")
         .args(["new", "templates", "--lang", "en"])
         .output()
         .unwrap();

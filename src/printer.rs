@@ -1,6 +1,4 @@
-#![allow(dead_code)]
-use ansi_term::Colour;
-use ansi_term::Colour::{Blue, Green, Yellow};
+use ansi_term::Colour::{self, Blue, Green, Yellow};
 
 pub fn print_logo() {
     let art = r"
@@ -24,13 +22,6 @@ pub fn warning<S: AsRef<str>>(msg: S) {
 pub fn success<S: AsRef<str>>(msg: S) {
     println!("{}", Blue.paint(msg.as_ref()));
 }
-pub fn orange<S: AsRef<str>>(msg: S) {
-    println!("{}", Colour::RGB(255, 165, 0).paint(msg.as_ref()));
-}
-pub fn green<S: AsRef<str>>(msg: S) {
-    println!("{}", Green.paint(msg.as_ref()));
-}
-
 pub fn gray<S: AsRef<str>>(msg: S) {
     println!("{}", Colour::RGB(128, 128, 128).paint(msg.as_ref()));
 }
