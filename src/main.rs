@@ -11,7 +11,6 @@ mod namer;
 mod printer;
 mod project;
 mod templates;
-mod updater;
 
 rust_i18n::i18n!("locales", fallback = "en");
 #[derive(Parser, Debug)]
@@ -36,8 +35,7 @@ pub struct Project {
     pub name: String,
     pub lang: String,
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     printer::print_logo();
     let opts: Opts = Opts::parse();
     match opts.subcmd {
@@ -45,9 +43,8 @@ async fn main() -> Result<()> {
             set_locale(&lang);
             let proj = Project {
                 name: project_name,
-                lang: lang.unwrap_or("en".to_string()),
+                lang: rust_i18n::locale().to_string(),
             };
-            updater::check_for_updates().await;
             project::create(&proj)?;
         }
     }

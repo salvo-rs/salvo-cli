@@ -3,8 +3,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use itertools::Itertools;
-
     use crate::Project;
     use crate::templates::classic;
     use crate::templates::classic::selection::{DbLib, DbType, Selected};
@@ -37,7 +35,7 @@ mod tests {
             let path = render_project(
                 name.to_owned(),
                 "en",
-                Selected {
+                Selected::Sql {
                     db_type: DbType::Sqlite,
                     db_lib: DbLib::Sqlx,
                 },
@@ -64,40 +62,51 @@ mod tests {
     }
 
     #[test]
-    fn test_write_project_all_combinations() {
-        // let db_types = [DbType::Sqlite, DbType::Mysql, DbType::Postgres, DbType::Mssql];
-        let db_types = [DbType::Sqlite, DbType::Mongodb];
-        let db_libs = [
-            DbLib::Sqlx,
-            DbLib::SeaOrm,
-            DbLib::Diesel,
-            DbLib::Rbatis,
-            DbLib::Mongodb,
-        ];
-
-        // Generate all combinations
-        let combinations = db_types
-            .iter()
-            .cartesian_product(db_libs.iter())
-            .collect::<Vec<_>>();
-
-        // Test each combination
-        for (db_type, db_lib) in combinations {
-            if (db_lib == &DbLib::Mongodb && db_type != &DbType::Mongodb)
-                || (db_lib != &DbLib::Mongodb && db_type == &DbType::Mongodb)
-            {
-                continue;
-            }
-
-            let user_selected = Selected {
-                db_type: *db_type,
-                db_lib: *db_lib,
-            };
-            let path_str = render_project(
-                format!("test_{:?}_{:?}", db_type, db_lib),
-                "zh",
-                user_selected,
+    fn project_language_controls_the_generated_readme() {
+        for (lang, heading) in [
+            ("en", "Introduction"),
+            ("zh_CN", "介绍"),
+            ("ja", "はじめに"),
+        ] {
+            let path = render_project(format!("locale_{lang}"), lang, Selected::Mongodb);
+            let readme = fs::read_to_string(format!("{path}/README.md")).unwrap();
+            assert!(
+                readme.lines().any(|line| line == format!("# {heading}")),
+                "{lang}"
             );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn render_every_menu_choice() {
+        let mut outputs = std::collections::BTreeSet::new();
+        for choice in Selected::all() {
+            let (lib, db) = choice.names();
+            assert!(outputs.insert((lib, db)));
+            let path = render_project(format!("render_{lib}_{db}"), "en", choice);
+            for file in ["Cargo.toml", "src/main.rs", ".jwt.toml", ".gitignore"] {
+                assert!(Path::new(&path).join(file).is_file(), "{path}/{file}");
+            }
+            cleanup(&path);
+        }
+        assert_eq!(outputs.len(), 13);
+    }
+
+    #[test]
+    fn check_projects_without_external_database() {
+        for choice in Selected::all().filter(|choice| {
+            matches!(
+                choice,
+                Selected::Mongodb
+                    | Selected::Sql {
+                        db_type: DbType::Sqlite,
+                        ..
+                    }
+            )
+        }) {
+            let (db_lib, db_type) = choice.names();
+            let path_str = render_project(format!("test_{db_type}_{db_lib}"), "zh", choice);
 
             let output = std::process::Command::new("cargo")
                 .arg("check")
@@ -129,7 +138,7 @@ mod tests {
             let path_str = render_project(
                 format!("test_{:?}_SeaOrm_docs", db_type),
                 "en",
-                Selected {
+                Selected::Sql {
                     db_type,
                     db_lib: DbLib::SeaOrm,
                 },
@@ -171,7 +180,7 @@ mod tests {
                 let path = render_project(
                     format!("setup_{db_lib}_{db_type}"),
                     "en",
-                    Selected { db_type, db_lib },
+                    Selected::Sql { db_type, db_lib },
                 );
                 let readme = fs::read_to_string(format!("{path}/README.md")).unwrap();
                 let sqlite_message = rust_i18n::t!("seleted_sqlite");
@@ -193,7 +202,7 @@ mod tests {
         let path = render_project(
             "mysql_scaffold_contract".into(),
             "en",
-            Selected {
+            Selected::Sql {
                 db_type: DbType::Mysql,
                 db_lib: DbLib::Sqlx,
             },

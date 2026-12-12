@@ -123,3 +123,13 @@ This project is licensed under the MIT OR Apache-2.0 License.
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
+
+### Creating projects offline
+
+`salvo new` renders the embedded templates without querying a version registry.
+Use your package manager to update the CLI. Building the generated application
+may still require downloading its dependencies.
+
+Generation uses a temporary directory beside the destination. An existing
+project is never replaced, and a failed render can be retried with the same
+name. Git initialization is best effort.
