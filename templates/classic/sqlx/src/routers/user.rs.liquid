@@ -1,4 +1,4 @@
-use rinja::Template;
+use askama::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub struct CreateInData {
 #[endpoint(tags("users"))]
 pub async fn create_user(idata: JsonBody<CreateInData>) -> JsonResult<SafeUser> {
     let CreateInData { username, password } = idata.into_inner();
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let password = utils::hash_password(&password)?;
     let conn = db::pool();
     let _ = sqlx::query!(

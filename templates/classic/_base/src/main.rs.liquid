@@ -122,6 +122,10 @@ mod tests {
     #[tokio::test]
     async fn generated_app_serves_requests_and_signs_tokens() {
         config::init();
+        let hash = crate::utils::hash_password("test-password").unwrap();
+        assert!(crate::utils::verify_password("test-password", &hash).is_ok());
+        assert!(crate::utils::verify_password("wrong-password", &hash).is_err());
+        assert!(crate::utils::verify_password("123", "$argon2id$v=19$m=19456,t=2,p=1$rcosL5pOPdA2c7i4ZuLA4Q$s0JGh78UzMmu1qZMpVUA3b8kWYLXcZhw7uBfwhYDJ4A").is_ok());
         let (token, _) = crate::hoops::jwt::get_token("test-user").unwrap();
         assert!(crate::hoops::jwt::decode_token(&token));
 

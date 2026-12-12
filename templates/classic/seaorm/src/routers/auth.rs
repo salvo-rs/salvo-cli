@@ -1,14 +1,15 @@
+use askama::Template;
 use cookie::Cookie;
-use rinja::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 
+use crate::entities::prelude::Users;
+use crate::entities::users;
 use crate::entities::users::Model;
-use crate::entities::{prelude::Users, users};
 use crate::hoops::jwt;
-use crate::{db, json_ok, utils, AppResult, JsonResult};
+use crate::{AppResult, JsonResult, db, json_ok, utils};
 
 #[handler]
 pub async fn login_page(res: &mut Response) -> AppResult<()> {
@@ -60,8 +61,7 @@ pub async fn post_login(
             .into());
     };
 
-    if utils::verify_password(&idata.password, &password).is_err()
-    {
+    if utils::verify_password(&idata.password, &password).is_err() {
         return Err(StatusError::unauthorized()
             .brief("Account not exist or password is incorrect.")
             .into());

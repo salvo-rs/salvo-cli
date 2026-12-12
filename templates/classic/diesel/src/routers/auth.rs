@@ -1,6 +1,6 @@
+use askama::Template;
 use cookie::Cookie;
 use diesel::prelude::*;
-use rinja::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::hoops::jwt;
 use crate::models::User;
 use crate::schema::*;
-use crate::{db, json_ok, utils, AppResult, JsonResult};
+use crate::{AppResult, JsonResult, db, json_ok, utils};
 
 #[handler]
 pub async fn login_page(res: &mut Response) -> AppResult<()> {
@@ -46,7 +46,11 @@ pub async fn post_login(
 ) -> JsonResult<LoginOutData> {
     let idata = idata.into_inner();
     let conn = &mut db::connect()?;
-    let Some(User{id, username, password}) = users::table
+    let Some(User {
+        id,
+        username,
+        password,
+    }) = users::table
         .filter(users::username.eq(&idata.username))
         .select((users::id, users::username, users::password))
         .first::<User>(conn)
@@ -57,8 +61,7 @@ pub async fn post_login(
             .into());
     };
 
-    if utils::verify_password(&idata.password, &password).is_err()
-    {
+    if utils::verify_password(&idata.password, &password).is_err() {
         return Err(StatusError::unauthorized()
             .brief("Account not exist or password is incorrect.")
             .into());

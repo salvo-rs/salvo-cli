@@ -1,12 +1,12 @@
+use askama::Template;
 use cookie::Cookie;
 use mongodb::bson::doc;
-use rinja::Template;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hoops::jwt;
-use crate::{db, json_ok, utils, AppResult, JsonResult};
+use crate::{AppResult, JsonResult, db, json_ok, utils};
 
 #[handler]
 pub async fn login_page(res: &mut Response) -> AppResult<()> {

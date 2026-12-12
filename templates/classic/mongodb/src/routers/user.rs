@@ -1,16 +1,17 @@
 use std::str::FromStr;
 
+use askama::Template;
 use futures_util::StreamExt;
-use mongodb::bson::{doc, oid::ObjectId};
-use rinja::Template;
+use mongodb::bson::doc;
+use mongodb::bson::oid::ObjectId;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
-use serde::{Deserialize,Serialize};
+use serde::{Deserialize, Serialize};
 use validator::Validate;
-use crate::hoops::jwt;
 
+use crate::hoops::jwt;
 use crate::models::SafeUser;
-use crate::{db, empty_ok, json_ok, utils, AppResult, EmptyResult, JsonResult};
+use crate::{AppResult, EmptyResult, JsonResult, db, empty_ok, json_ok, utils};
 
 #[derive(Template)]
 #[template(path = "user_list_page.html")]
@@ -117,8 +118,12 @@ pub struct UserListQuery {
     pub page_size: u64,
 }
 
-fn default_page() -> u64 { 1 }
-fn default_page_size() -> u64 { 10 }
+fn default_page() -> u64 {
+    1
+}
+fn default_page_size() -> u64 {
+    10
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct UserListResponse {
@@ -142,7 +147,11 @@ pub async fn list_users(query: &mut Request, depot: &mut Depot) -> JsonResult<Us
     let mut cursor = coll_users
         .find(filter)
         .await?
-        .skip(((query.current_page - 1) * query.page_size).try_into().unwrap())
+        .skip(
+            ((query.current_page - 1) * query.page_size)
+                .try_into()
+                .unwrap(),
+        )
         .take(query.page_size as usize);
 
     let mut users = Vec::new();

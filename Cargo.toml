@@ -1,13 +1,13 @@
 [package]
 name = "salvo-cli"
-version = "0.3.0"
+version = "0.4.2"
 authors = ["Fankai Liu <liufankai137@outlook.com>", "mrxiaozhuox <mrxzx.info@gmail.com>", "Chris Young <chris@veco.id>"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.99"
 readme = "./README.md"
 keywords = ["salvo", "cli", "template"]
 description = "Cli for the Salvo web framework, creates clean, easy-to-read code, saving you time for the more enjoyable aspects of life."
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/salvo-rs/salvo-cli"
 
 [[bin]]
@@ -16,21 +16,21 @@ path = "src/main.rs"
 
 [dependencies]
 ansi_term = "0.12.1"
-anyhow = "1.0.100"
-base64 = "0.22"
-clap = { version = "4.5.49", features = ["derive"] }
-dialoguer = "0.12.0"
+anyhow = "1.0.105"
+base64 = "0.23"
+clap = { version = "4.6.10", features = ["derive"] }
+dialoguer = "0.12.1"
 getrandom = { version = "0.4", features = ["std"] }
 git2 = "0.21.0"
 liquid = "0.26.11"
-rust-embed = { version = "8.8.0" }
-rust-i18n = "4.1.0"
+rust-embed = { version = "8.14.0" }
+rust-i18n = "4.2.4"
 strum = { version = "0.28.0", features = ["derive"] }
-tempfile = "3.15"
+tempfile = "3.27"
 unicode-xid = "0.2.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

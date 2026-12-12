@@ -49,8 +49,8 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=30
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features mysql,rustls
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features mysql,rustls
       - run: cargo test --locked generated_mysql_project_migrates_and_compiles -- --ignored --nocapture
         env:
           SALVO_CLI_TEST_MYSQL_URL: mysql://scaffold:scaffold_test@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/scaffold_test
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy
       - name: Cache cargo registry
@@ -99,7 +99,7 @@ jobs:
     needs: [typos, format, clippy]
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.0
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:

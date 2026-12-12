@@ -44,7 +44,7 @@ fn publish_project(destination: &Path, render: impl FnOnce(&Path) -> Result<()>)
     publish_directory(staging.path(), destination)
         .with_context(|| format!("failed to publish project at {}", destination.display()))?;
     // The directory moved. Do not let cleanup act on a reused staging name.
-    let _ = staging.into_path();
+    let _ = staging.keep();
     Ok(())
 }
 
