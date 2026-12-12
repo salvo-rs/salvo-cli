@@ -62,6 +62,23 @@ mod tests {
     }
 
     #[test]
+    fn project_language_controls_the_generated_readme() {
+        for (lang, heading) in [
+            ("en", "Introduction"),
+            ("zh_CN", "介绍"),
+            ("ja", "はじめに"),
+        ] {
+            let path = render_project(format!("locale_{lang}"), lang, Selected::Mongodb);
+            let readme = fs::read_to_string(format!("{path}/README.md")).unwrap();
+            assert!(
+                readme.lines().any(|line| line == format!("# {heading}")),
+                "{lang}"
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
     fn render_every_menu_choice() {
         let mut outputs = std::collections::BTreeSet::new();
         for choice in Selected::all() {

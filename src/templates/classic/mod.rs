@@ -105,16 +105,9 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
         "bind_3": bind_3,
     });
     for key in [
-        "main_log_message",
-        "config_error_no_exits",
-        "config_error_read",
-        "config_error_parse",
-        "config_error_read_failed",
         "username",
         "password",
-        "incorrect_password",
         "login",
-        "user",
         "add_user",
         "lang",
         "rbatis_website",
@@ -125,7 +118,6 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
         "previous_page",
         "page",
         "total_records",
-        "page_size",
         "update",
         "delete",
         "next_page",
@@ -139,13 +131,8 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
         "yes",
         "cancel",
         "open_api_page",
-        "login_page",
         "operation",
-        "create_success_seaorm__mysql_or_pgsql_install_seaorm",
-        "is_starting",
         "listen_on",
-        "database_connection_failed",
-        "user_does_not_exist",
         "rust_version_tip",
         "introduction_title",
         "introduction_content",
@@ -177,13 +164,10 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
     ] {
         data.insert(
             key.into(),
-            liquid::model::Value::scalar(t!(key).into_owned()),
+            liquid::model::Value::scalar(t!(key, locale = proj.lang.as_str()).into_owned()),
         );
     }
     for key in [
-        "create_success_mysql_or_pgsql_fist_use",
-        "create_success_seaorm__mysql_or_pgsql_fist_use",
-        "create_success_diesel__mysql_or_pgsql_fist_use",
         "initialization_sqlx_cli_not_sqlite",
         "initialization_seaorm_cli_not_sqlite",
         "initialization_diesel_cli_not_sqlite",
@@ -194,7 +178,7 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
     ] {
         data.insert(
             key.into(),
-            liquid::model::Value::scalar(t!(key).replace(r"\n", "\n")),
+            liquid::model::Value::scalar(t!(key, locale = proj.lang.as_str()).replace(r"\n", "\n")),
         );
     }
 

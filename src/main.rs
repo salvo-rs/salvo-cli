@@ -43,7 +43,7 @@ fn main() -> Result<()> {
             set_locale(&lang);
             let proj = Project {
                 name: project_name,
-                lang: lang.unwrap_or("en".to_string()),
+                lang: rust_i18n::locale().to_string(),
             };
             project::create(&proj)?;
         }
