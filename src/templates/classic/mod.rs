@@ -75,6 +75,7 @@ fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> 
 #[cfg(windows)]
 fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
