@@ -209,7 +209,7 @@ pub(crate) fn create_files(project_path: &Path, selected: Selected, proj: &Proje
 
 fn write_jwt_key(project_path: &Path) -> Result<()> {
     let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key)?;
+    getrandom::fill(&mut key)?;
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
