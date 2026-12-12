@@ -55,6 +55,7 @@ diesel = { version = "2.4.1", features = ["r2d2", "mysql"]}
 {%- endif %}
 {%- if db_type == "sqlite" %}
 diesel = { version = "2.4.1", features = ["r2d2", "sqlite", "returning_clauses_for_sqlite_3_35"]}
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 {%- endif %}
 {%- endif %}
 {%- if db_lib == "rbatis" %}
