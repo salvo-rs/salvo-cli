@@ -39,6 +39,9 @@ pub fn is_conflicting_artifact_name(name: &str) -> bool {
 /// elsewhere. `cargo new` has a few restrictions, such as checking for
 /// reserved names. crates.io has even more restrictions.
 pub fn validate_package_name(name: &str, what: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("the {what} cannot be empty");
+    }
     let mut chars = name.chars();
     if let Some(ch) = chars.next() {
         if ch.is_ascii_digit() {
@@ -85,6 +88,12 @@ mod tests {
         assert!(validate_package_name("hello_world", "package name").is_ok());
         assert!(validate_package_name("hello-world", "package name").is_ok());
         assert!(validate_package_name("_internal", "package name").is_ok());
+    }
+
+    #[test]
+    fn validate_package_name_rejects_empty_name() {
+        let err = validate_package_name("", "package name").unwrap_err();
+        assert!(err.to_string().contains("cannot be empty"));
     }
 
     #[test]
