@@ -178,7 +178,7 @@ fn a_new_project_works() {
     write(
         root.path(),
         "my-api/queries/notes.toml",
-        "[list_notes]\nroute = 'GET /notes'\nreturns = 'many'\nparams.user_id = 'login'\n\
+        "[list_notes]\nroute = 'GET /notes'\nreturns = 'many'\n\
          sql = 'select id, title from notes where user_id = :user_id'\n",
     );
     let report = salvo_in(&root, &["generate", "--database-url", &url]);

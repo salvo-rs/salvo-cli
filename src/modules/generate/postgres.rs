@@ -1,6 +1,6 @@
 //! Asks Postgres for the types of a query. The query is prepared but never executed.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -25,6 +25,23 @@ pub struct ResultColumn {
     pub info: PgTypeInfo,
     /// Comes straight from a table column that is `not null`.
     pub not_null: bool,
+    /// The table column it comes straight from, also through subqueries and under another name.
+    pub origin: Option<TableColumn>,
+}
+
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    /// Whether the name alone means this table, and not one in another schema.
+    pub is_visible: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableColumn {
+    pub schema: String,
+    pub table: String,
+    pub name: String,
 }
 
 impl Database {
@@ -59,7 +76,7 @@ impl Database {
             }
         };
 
-        let not_null = self.not_null(&statement).await?;
+        let origins = self.origins(&statement).await?;
         Ok(Ok(Description {
             params: match statement.parameters() {
                 Some(Either::Left(params)) => params.to_vec(),
@@ -68,37 +85,80 @@ impl Database {
             columns: statement
                 .columns()
                 .iter()
-                .map(|column| ResultColumn {
-                    name: column.name().to_owned(),
-                    info: column.type_info().clone(),
-                    not_null: column
+                .map(|column| {
+                    let origin = column
                         .relation_id()
                         .zip(column.relation_attribute_no())
-                        .is_some_and(|(table, number)| not_null.contains(&(table.0, number))),
+                        .and_then(|(table, number)| origins.get(&(table.0, number)));
+                    ResultColumn {
+                        name: column.name().to_owned(),
+                        info: column.type_info().clone(),
+                        not_null: origin.is_some_and(|(_, not_null)| *not_null),
+                        origin: origin.map(|(column, _)| column.clone()),
+                    }
                 })
                 .collect(),
         }))
     }
 
-    async fn not_null(&mut self, statement: &PgStatement) -> Result<BTreeSet<(u32, i16)>> {
+    /// Every column of the tables that the result comes from, and whether it is `not null`.
+    async fn origins(
+        &mut self,
+        statement: &PgStatement,
+    ) -> Result<BTreeMap<(u32, i16), (TableColumn, bool)>> {
         let tables: Vec<Oid> = statement
             .columns()
             .iter()
             .filter_map(|column| column.relation_id())
             .collect();
         if tables.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(BTreeMap::new());
         }
-        let rows: Vec<(Oid, i16)> = sqlx::query_as(
-            "select attrelid, attnum from pg_catalog.pg_attribute \
-             where attnotnull and attrelid = any($1)",
+        let rows: Vec<(Oid, i16, String, String, String, bool)> = sqlx::query_as(
+            "select attrelid, attnum, nspname::text, relname::text, attname::text, attnotnull \
+             from pg_catalog.pg_attribute \
+             join pg_catalog.pg_class c on c.oid = attrelid \
+             join pg_catalog.pg_namespace n on n.oid = relnamespace \
+             where attrelid = any($1)",
         )
         .bind(tables)
         .fetch_all(&mut self.connection)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(table, number)| (table.0, number))
+            .map(|(relation, number, schema, table, name, not_null)| {
+                let column = TableColumn {
+                    schema,
+                    table,
+                    name,
+                };
+                ((relation.0, number), (column, not_null))
+            })
+            .collect())
+    }
+
+    /// All tables and views, apart from those of Postgres itself.
+    pub async fn tables(&mut self) -> Result<Vec<Table>> {
+        let rows: Vec<(String, String, bool, Vec<String>)> = sqlx::query_as(
+            "select nspname::text, relname::text, pg_catalog.pg_table_is_visible(c.oid), \
+             array_agg(attname::text order by attnum) \
+             from pg_catalog.pg_attribute \
+             join pg_catalog.pg_class c on c.oid = attrelid \
+             join pg_catalog.pg_namespace n on n.oid = relnamespace \
+             where attnum > 0 and not attisdropped and relkind = any('{r,p,v,m,f}') \
+             and nspname <> 'information_schema' and nspname not like 'pg\\_%' \
+             group by nspname, relname, c.oid",
+        )
+        .fetch_all(&mut self.connection)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(schema, name, is_visible, columns)| Table {
+                schema,
+                name,
+                is_visible,
+                columns,
+            })
             .collect())
     }
 }
@@ -118,7 +178,7 @@ fn explain(error: &PgDatabaseError, sql: &Sql) -> String {
             .rsplit('$')
             .next()
             .and_then(|number| number.parse::<usize>().ok())
-            .and_then(|number| sql.params.get(number.checked_sub(1)?))
+            .and_then(|number| sql.param(number))
     {
         text.push_str(&format!(
             ". Add a cast to `:{0}`, e.g. `:{0}::text`",

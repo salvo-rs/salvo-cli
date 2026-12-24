@@ -34,9 +34,7 @@ pub fn hints(sql: &str, columns: usize) -> Vec<Hint> {
         .iter()
         .any(|word| ["ROLLUP", "CUBE", "GROUPING"].contains(&word.as_str()));
 
-    let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .ok()
-        .and_then(|mut statements| statements.pop());
+    let statement = parse(sql);
     let result = statement.as_ref().and_then(|statement| {
         let mut tables = Tables {
             outer_join,
@@ -73,6 +71,12 @@ pub fn hints(sql: &str, columns: usize) -> Vec<Hint> {
             }]
         })
         .collect()
+}
+
+/// `None` for SQL that Postgres understands and this parser does not.
+pub fn parse(sql: &str) -> Option<Statement> {
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql);
+    statements.ok()?.pop()
 }
 
 fn words(sql: &str) -> Vec<String> {

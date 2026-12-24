@@ -13,21 +13,20 @@ returning id, email, name, created_at
 returns = "one"
 sql = "select id, password_hash from users where email = :email"
 
+# `:user_id` is who is logged in, because of [generate.params] in salvo.toml.
 [get_me]
 summary = "The user who is logged in"
 route = "GET /me"
 returns = "one"
 row = "User"
-params.id = "login"
-sql = "select id, email, name, created_at from users where id = :id"
+sql = "select id, email, name, created_at from users where id = :user_id"
 
 [update_me]
 summary = "Changes the user who is logged in"
 route = "PATCH /me"
 returns = "one"
 row = "User"
-params.id = "login"
 sql = '''
-update users set name = coalesce(:name?, name) where id = :id
+update users set name = coalesce(:name?, name) where id = :user_id
 returning id, email, name, created_at
 '''

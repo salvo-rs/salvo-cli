@@ -3,6 +3,14 @@ crate = "{{name}}"
 hoops = "src/hoops"
 database = "postgres"
 
+[generate]
+# No route may return these, `salvo generate` fails instead. In Rust they are there, but not in JSON.
+private = ["password_hash"]
+
+[generate.params]
+# In every route, `:user_id` is the user who is logged in, and not something the client sends.
+user_id = "login"
+
 [modules.jwt-auth]
 path = "src/hoops/jwt_auth.rs"
 

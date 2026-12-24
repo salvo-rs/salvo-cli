@@ -5,8 +5,17 @@ use anyhow::{Result, bail};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sql {
     pub text: String,
-    /// In the order of `$1`, `$2`, …
     pub params: Vec<Param>,
+    /// What `$1`, `$2`, … stand for.
+    pub placeholders: Vec<Placeholder>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placeholder {
+    /// The value of the parameter with this index.
+    Value(usize),
+    /// `:name.sent`: whether there is a value, and be it null.
+    Sent(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +23,8 @@ pub struct Param {
     pub name: String,
     /// Written as `:name?` at least once.
     pub optional: bool,
+    /// The SQL has `:name.sent`, so null and left out are two different things.
+    pub clearable: bool,
 }
 
 impl Sql {
@@ -21,6 +32,7 @@ impl Sql {
         let source = source.trim().trim_end_matches(';').trim_end();
         let mut text = String::with_capacity(source.len());
         let mut params: Vec<Param> = Vec::new();
+        let mut placeholders: Vec<Placeholder> = Vec::new();
         let mut rest = source;
         // The brackets that are open, because `a[1:b]` is a slice and has no parameter.
         let mut open = Vec::new();
@@ -47,16 +59,33 @@ impl Sql {
                     rest = &rest[1 + name.len()..];
                     let optional = rest.starts_with('?');
                     rest = rest.strip_prefix('?').unwrap_or(rest);
+                    let after = rest.strip_prefix(".sent");
+                    let after = after.filter(|after| !after.starts_with(is_word));
+                    rest = after.unwrap_or(rest);
                     let index = params.iter().position(|param| param.name == name);
                     let index = index.unwrap_or_else(|| {
                         params.push(Param {
                             name: name.to_owned(),
                             optional: false,
+                            clearable: false,
                         });
                         params.len() - 1
                     });
-                    params[index].optional |= optional;
-                    text.push_str(&format!("${}", index + 1));
+                    params[index].optional |= optional || after.is_some();
+                    params[index].clearable |= after.is_some();
+                    let new = match after {
+                        Some(_) => Placeholder::Sent(index),
+                        None => Placeholder::Value(index),
+                    };
+                    let known = placeholders.iter().position(|old| *old == new);
+                    let number = known.unwrap_or_else(|| {
+                        placeholders.push(new);
+                        placeholders.len() - 1
+                    });
+                    text.push_str(&format!("${}", number + 1));
+                    if after.is_some() {
+                        text.push_str("::bool");
+                    }
                     continue;
                 }
                 _ => {
@@ -73,7 +102,26 @@ impl Sql {
             text.push_str(&rest[..length]);
             rest = &rest[length..];
         }
-        Ok(Self { text, params })
+        for (index, param) in params.iter().enumerate() {
+            if !placeholders.contains(&Placeholder::Value(index)) {
+                bail!(
+                    "`:{0}.sent` also needs `:{0}`, the value itself",
+                    param.name
+                );
+            }
+        }
+        Ok(Self {
+            text,
+            params,
+            placeholders,
+        })
+    }
+
+    /// The parameter that `$1`, `$2`, … got its value from.
+    pub fn param(&self, number: usize) -> Option<&Param> {
+        let (Placeholder::Value(index) | Placeholder::Sent(index)) =
+            self.placeholders.get(number.checked_sub(1)?)?;
+        self.params.get(*index)
     }
 
     /// The line that contains a 1-based character position, as Postgres reports it.
@@ -228,6 +276,31 @@ mod tests {
         ] {
             assert_eq!(parse(source).0, expected);
         }
+    }
+
+    #[test]
+    fn knows_whether_a_value_was_sent() {
+        let sql = Sql::parse(
+            "update a set b = case when :b.sent then :b else b end, c = :c.sentence where :b.sent",
+        )
+        .unwrap();
+        assert_eq!(
+            sql.text,
+            "update a set b = case when $1::bool then $2 else b end, c = $3.sentence where $1::bool"
+        );
+        assert_eq!(
+            sql.placeholders,
+            [
+                Placeholder::Sent(0),
+                Placeholder::Value(0),
+                Placeholder::Value(1)
+            ]
+        );
+        assert!(sql.params[0].optional && sql.params[0].clearable);
+        assert!(!sql.params[1].optional && !sql.params[1].clearable);
+        assert_eq!(sql.param(2).unwrap().name, "b");
+        assert_eq!(sql.param(4), None);
+        assert!(Sql::parse("select :a.sent").is_err());
     }
 
     #[test]

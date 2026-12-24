@@ -40,6 +40,10 @@ pub struct Generate {
     pub output: String,
     /// Function that returns the id of the user who is logged in: `fn(&Depot) -> Option<T>`.
     pub login: Option<String>,
+    /// Columns that never leave the server, as `column` or `table.column`.
+    pub private: Vec<String>,
+    /// Where parameters come from in every query, like `params` of a single one.
+    pub params: BTreeMap<String, String>,
 }
 
 impl Default for Generate {
@@ -48,6 +52,8 @@ impl Default for Generate {
             queries: "queries".into(),
             output: "src/queries".into(),
             login: None,
+            private: Vec::new(),
+            params: BTreeMap::new(),
         }
     }
 }
