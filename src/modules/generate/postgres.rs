@@ -29,6 +29,14 @@ pub struct ResultColumn {
     pub origin: Option<TableColumn>,
 }
 
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    /// Whether the name alone means this table, and not one in another schema.
+    pub is_visible: bool,
+    pub columns: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableColumn {
     pub schema: String,
@@ -129,24 +137,27 @@ impl Database {
             .collect())
     }
 
-    /// The columns of all tables and views, apart from those of Postgres itself.
-    pub async fn columns(&mut self) -> Result<Vec<TableColumn>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "select nspname::text, relname::text, attname::text \
+    /// All tables and views, apart from those of Postgres itself.
+    pub async fn tables(&mut self) -> Result<Vec<Table>> {
+        let rows: Vec<(String, String, bool, Vec<String>)> = sqlx::query_as(
+            "select nspname::text, relname::text, pg_catalog.pg_table_is_visible(c.oid), \
+             array_agg(attname::text order by attnum) \
              from pg_catalog.pg_attribute \
              join pg_catalog.pg_class c on c.oid = attrelid \
              join pg_catalog.pg_namespace n on n.oid = relnamespace \
              where attnum > 0 and not attisdropped and relkind = any('{r,p,v,m,f}') \
-             and nspname <> 'information_schema' and nspname not like 'pg\\_%'",
+             and nspname <> 'information_schema' and nspname not like 'pg\\_%' \
+             group by nspname, relname, c.oid",
         )
         .fetch_all(&mut self.connection)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(schema, table, name)| TableColumn {
+            .map(|(schema, name, is_visible, columns)| Table {
                 schema,
-                table,
                 name,
+                is_visible,
+                columns,
             })
             .collect())
     }

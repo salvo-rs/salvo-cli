@@ -7,6 +7,7 @@ mod private;
 mod query_file;
 mod render;
 mod sql;
+mod trace;
 mod types;
 
 use std::collections::BTreeMap;
@@ -71,7 +72,7 @@ Keys:
            keeps the old value then. It also does for a null in the JSON body, so to let clients clear a value,
            ask with `:bio.sent` whether there was one, as above.
            In a route, the columns that it returns need names: `*` and whole rows, as in `json_agg(posts)`, are
-           refused.
+           refused, unless they come from a subquery that has the names.
   returns  "one" (404 without a row) or "many". Leave it out when the SQL returns no columns: the route then
            answers 204, or 404 when it has a parameter in the path and no row matched.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
@@ -99,7 +100,8 @@ Settings in salvo.toml, all optional:
   output = "src/queries"          # relative to the crate
   login = "crate::auth::user_id"  # fn(&Depot) -> Option<T>, found by itself with `salvo add jwt-auth`
   # Columns that no route may return, also under another name or inside an expression. Queries without a route
-  # may, but their structs leave them out of JSON. What a view or an SQL function returns is not looked into.
+  # may, but their structs leave them out of JSON. SQL that is too unusual to follow counts as private. What a view
+  # or an SQL function does inside is not looked into.
   private = ["password_hash", "posts.internal_note"]
 
   # `params` for every query with a route, so that nobody forgets it. Set these two up first.
@@ -446,8 +448,8 @@ async fn describe<'a>(
     enums: &mut Enums,
 ) -> Result<Vec<Vec<Typed<'a>>>> {
     let mut database = Database::connect(url).await?;
-    let columns = database.columns().await?;
-    let rules = Rules::new(private, columns)
+    let tables = database.tables().await?;
+    let rules = Rules::new(private, tables)
         .map_err(|error| invalid_settings(format!("private: {error}")))?;
     let mut problems = Vec::new();
     let mut typed = Vec::new();

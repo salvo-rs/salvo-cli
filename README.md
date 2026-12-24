@@ -154,13 +154,14 @@ tenant_id = "crate::auth::tenant_id"
 
 - **Private columns.** `salvo generate` fails when a route returns one, also under another name or inside an expression.
   Queries without a route may read them, but their structs leave them out of JSON. A route for admins can say
-  `allow_private = ["internal_note"]`. Views and SQL functions are not looked into.
+  `allow_private = ["internal_note"]`. SQL that is too unusual to follow counts as private. What a view or an SQL
+  function does inside is not looked into.
 - **Values that the client must not choose.** In every route, `:user_id` is now the user who is logged in, and the route
   answers 401 without a login. A path stands for a function of yours, `fn(&Depot) -> Option<T>`. A single query can set
   its own, like `params.id = "uuidv7"` for a new id, or `params.user_id = "client"` where the client may choose. If the
   table has `default uuidv7()` (Postgres 18), leave the id out of the SQL instead.
-- **No `select *` in a route,** and no whole rows as in `json_agg(posts)`. A column that is added to the table later
-  would show up in the API.
+- **No `select *` in a route,** and no whole rows as in `json_agg(posts)`, unless a subquery names the columns. One that
+  is added to the table later would show up in the API.
 - **Dates and flags that the server sets** go into the SQL: `updated_at = now()`, `where deleted_at is null`.
 
 A route is as open as its SQL. Compare with `:user_id` where a row belongs to a user, or add a hoop that requires a

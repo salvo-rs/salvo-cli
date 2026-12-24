@@ -116,6 +116,10 @@ sql = "delete from users where id = :id"
 returns = "one"
 sql = "select id, email as address from users where email = :email"
 
+[dump]
+returns = "many"
+sql = "select u.*, upper(email) as loud, to_jsonb(u) as everything, lower(name) as quiet from users u where id = :id"
+
 [rename_all_teams]
 route = "PUT /teams"
 sql = "update teams set name = case when :name.sent then :name else name end"
@@ -417,6 +421,11 @@ async fn the_api_works() {
     assert_eq!((found.id, found.address.as_str()), (params.id, "eve@example.com"));
     // Private columns stay out of the JSON, even under another name.
     assert_eq!(serde_json::to_value(&found).unwrap(), json!({"id": params.id}));
+    let dump = users::dump(&mut *transaction, params.id).await.unwrap().remove(0);
+    assert_eq!((dump.loud.as_deref(), dump.quiet.as_deref()), (Some("EVE@EXAMPLE.COM"), Some("eve")));
+    let json = serde_json::to_value(&dump).unwrap();
+    let keys: Vec<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["bio", "id", "name", "quiet", "role", "team_id"]);
     let params = users::EditUserParams { id: params.id, name: None, bio: Some(Some("!".into())), team_id: Some(None) };
     let edited = users::edit_user(&mut *transaction, &params).await.unwrap().unwrap();
     assert_eq!((edited.name.as_str(), edited.bio.as_deref()), ("Eve", Some("!")));
