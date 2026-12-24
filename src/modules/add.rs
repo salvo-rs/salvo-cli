@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use super::config::{Config, Installed, original_path, record};
+use super::config::{Config, Installed, original_manifest_path, original_path, record};
 use super::detect::{Package, Workspace};
 use super::init::slashes;
 use super::plan::Plan;
@@ -24,6 +24,7 @@ edit from then on. How to use it is explained at the top of the file.
 When it fails, nothing was changed:
   FILE_EXISTS           The project has a file with that name. Add the module with --as <other_name>
   UNSUPPORTED_VERSION   The message names the crates and versions it needs. Upgrade those first
+  INLINE_MODULE         The code of `mod hoops` is in the crate root. Move it to a file of its own
   UNKNOWN_MODULE        The message lists the modules there are";
 
 #[derive(clap::Args, Debug)]
@@ -137,10 +138,15 @@ pub fn install(
     rename: Option<&str>,
     from: Option<&Path>,
 ) -> Result<Installation> {
-    let Module { manifest, source } = Module::load(name, from)?;
+    let Module {
+        manifest,
+        manifest_source,
+        source,
+    } = Module::load(name, from)?;
     let package = workspace.package(&config.package)?;
     let rust_name = rename.unwrap_or(&manifest.module);
-    if syn::parse_str::<syn::Ident>(rust_name).is_err() {
+    // The file for `mod r#type;` is `type.rs`, which is more trouble than another name.
+    if rust_name.starts_with("r#") || syn::parse_str::<syn::Ident>(rust_name).is_err() {
         return Err(Failure::error(
             "INVALID_NAME",
             format!("`{rust_name}` is not a valid Rust module name"),
@@ -165,6 +171,7 @@ pub fn install(
     let requirements = require(plan, root, workspace, package, &manifest)?;
     plan.write(target.clone(), source.clone())?;
     plan.write(original_path(root, name), source)?;
+    plan.write(original_manifest_path(root, name), manifest_source)?;
     declare_module(plan, package, &directory, rust_name)?;
     let path = relative(root, &target);
     record(
@@ -244,7 +251,11 @@ pub fn require<'a>(
         (&manifest.dependencies, false),
         (&manifest.dev_dependencies, true),
     ];
-    dependencies::check_versions(package, tables.iter().flat_map(|(wanted, _)| *wanted))?;
+    let all = tables.iter().flat_map(|(wanted, dev)| {
+        let wanted = wanted.iter();
+        wanted.map(|(name, wanted)| (name, wanted, *dev))
+    });
+    dependencies::check(package, all)?;
     let mut dependencies = Vec::new();
     for (wanted, dev) in tables {
         for (name, wanted) in wanted {
@@ -303,10 +314,26 @@ pub fn declare_module(
         format!("pub mod {name};")
     };
     plan.write(file.clone(), declare::insert(&source, &declaration)?)?;
-    if existing.is_some() {
+    if file == root_file {
         return Ok(());
     }
 
+    // The directory only counts if the crate root says `mod hoops;`.
+    let source = plan.read(root_file)?.unwrap_or_default();
+    let name = directory.file_name().unwrap_or_default().to_string_lossy();
+    if directory.parent() == root_file.parent() && declare::is_inline(&source, &name)? {
+        return Err(Failure::error(
+            "INLINE_MODULE",
+            format!(
+                "{} has the code of `mod {name}` inline. Nothing was changed. Move it to {} and leave `mod {name};`",
+                root_file.display(),
+                directory.join("mod.rs").display()
+            ),
+        ));
+    }
+    if existing.is_some() {
+        return Ok(());
+    }
     let parent = directory
         .file_name()
         .and_then(|name| name.to_str())
@@ -318,7 +345,6 @@ pub fn declare_module(
                 directory.display()
             )
         })?;
-    let source = plan.read(root_file)?.unwrap_or_default();
     if !declare::declares(&source, parent)? {
         let declaration = format!("{visibility}mod {parent};");
         plan.write(

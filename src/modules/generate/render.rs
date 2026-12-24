@@ -1,6 +1,6 @@
 //! Writes the Rust code.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::nullable::{Hint, hints};
@@ -28,8 +28,13 @@ struct Field {
     optional: bool,
 }
 
-/// Names in the generated code that come from other crates or from this file.
-const TAKEN: [&str; 21] = [
+/// Names in the generated code that come from Rust, other crates or this file.
+const TAKEN: [&str; 26] = [
+    "String",
+    "Vec",
+    "Option",
+    "Result",
+    "Box",
     "Value",
     "Uuid",
     "DateTime",
@@ -53,12 +58,21 @@ const TAKEN: [&str; 21] = [
     "Self",
 ];
 
+/// More of them in `mod.rs`, where the enums are.
+const TAKEN_IN_ROOT: [&str; 6] = [
+    "StatusCode",
+    "Components",
+    "Operation",
+    "Response",
+    "Scribe",
+    "EndpointOutRegister",
+];
+
 pub struct Settings {
     /// E.g. `crate::query_error`. `None` when no query has a route.
     pub error_module: Option<String>,
     pub login: Option<Login>,
-    /// Names that several files use for structs in the API docs.
-    pub ambiguous: BTreeSet<String>,
+    pub schemas: Schemas,
 }
 
 pub struct Login {
@@ -222,6 +236,83 @@ impl<'a> Typed<'a> {
     }
 }
 
+/// What structs and enums are called in the API docs, where everything shares one list. Without a
+/// name of its own, a struct would appear with its whole Rust path.
+pub struct Schemas {
+    enums: BTreeMap<String, String>,
+    /// By file and struct.
+    structs: BTreeMap<(String, String), String>,
+}
+
+impl Schemas {
+    pub fn new(files: &[QueryFile], typed: &[Vec<Typed>], enums: &Enums) -> Self {
+        // The error type has these.
+        let mut taken = BTreeSet::from(["Error".to_owned(), "ErrorDetail".to_owned()]);
+        let mut unique = |base: String| {
+            let numbered = (2..).map(|number| format!("{base}{number}"));
+            let mut names = std::iter::once(base.clone()).chain(numbered);
+            let name = names.find(|name| !taken.contains(name)).unwrap_or(base);
+            taken.insert(name.clone());
+            name
+        };
+        let enums: BTreeMap<_, _> = enums
+            .keys()
+            .map(|name| (name.clone(), unique(name.clone())))
+            .collect();
+
+        let mut names: Vec<(&QueryFile, String)> = Vec::new();
+        for (file, queries) in files.iter().zip(typed) {
+            names.extend(
+                documented_structs(queries)
+                    .into_iter()
+                    .map(|name| (file, name)),
+            );
+        }
+        // First the names that need no change, so that no invented one gets in their way.
+        let is_shared = |name: &str| {
+            names.iter().filter(|(_, other)| other == name).count() > 1
+                || enums.contains_key(name)
+                || ["Error", "ErrorDetail"].contains(&name)
+        };
+        let (shared, single): (Vec<_>, Vec<_>) =
+            names.iter().partition(|(_, name)| is_shared(name));
+        let mut structs = BTreeMap::new();
+        for (file, name) in single {
+            structs.insert((file.name.clone(), name.clone()), unique(name.clone()));
+        }
+        for (file, name) in shared {
+            let prefixed = format!("{}{name}", pascal_case(&file.name));
+            structs.insert((file.name.clone(), name.clone()), unique(prefixed));
+        }
+        Self { enums, structs }
+    }
+
+    fn of_struct(&self, file: &QueryFile, name: &str) -> String {
+        let key = (file.name.clone(), name.to_owned());
+        self.structs.get(&key).cloned().unwrap_or(key.1)
+    }
+
+    fn of_enum<'a>(&'a self, name: &'a str) -> &'a str {
+        self.enums.get(name).map_or(name, String::as_str)
+    }
+}
+
+/// The structs of a file that appear in the API docs.
+fn documented_structs(queries: &[Typed]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if queries.iter().any(|typed| typed.query.route.is_some()) {
+        for typed in queries {
+            if !typed.columns.is_empty() {
+                names.insert(typed.row_name());
+            }
+            if let Some(route) = typed.query.route.as_ref().filter(|route| route.has_body()) {
+                names.insert(typed.client_struct(route));
+            }
+        }
+    }
+    names
+}
+
 /// `None` when not even `r#` makes it a name.
 fn rust_name(name: &str) -> Option<String> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
@@ -252,7 +343,20 @@ pub fn query_file(
     let mut code = String::new();
     let mut structs: Vec<(String, Vec<Field>)> = Vec::new();
     let mut problems = Vec::new();
+    // The file imports all of them, whichever query they belong to.
+    let enums: BTreeSet<&str> = queries
+        .iter()
+        .flat_map(Typed::types)
+        .filter_map(enum_name)
+        .collect();
     for typed in queries {
+        let handler = format!("handle_{}", typed.query.name);
+        if typed.query.route.is_some() && queries.iter().any(|other| other.query.name == handler) {
+            problems.push(format!(
+                "{} [{handler}]: the handler of [{}] has this name, choose another",
+                file.path, typed.query.name
+            ));
+        }
         let mut add = |name: String, purpose: Purpose, fields: &[Field]| {
             let shared = purpose == Purpose::Row && typed.query.row.is_some();
             let existing = structs.iter().find(|(other, _)| *other == name);
@@ -265,16 +369,18 @@ pub fn query_file(
                 }
                 return;
             }
-            if TAKEN.contains(&name.as_str())
-                || typed.types().any(|ty| *ty == RustType::Enum(name.clone()))
-            {
+            if TAKEN.contains(&name.as_str()) || enums.contains(name.as_str()) {
+                let remedy = match purpose {
+                    Purpose::Row => "choose another with `row`",
+                    _ => "rename the query",
+                };
                 problems.push(format!(
-                    "{} [{}]: the name {name} is taken, choose another with `row`",
+                    "{} [{}]: the name {name} is taken, {remedy}",
                     file.path, typed.query.name
                 ));
             }
             let schema = (has_routes && matches!(purpose, Purpose::Row | Purpose::Body))
-                .then(|| schema_name(file, &name, settings));
+                .then(|| settings.schemas.of_struct(file, &name));
             write_struct(&mut code, &name, purpose, schema, fields);
             structs.push((name, fields.to_vec()));
         };
@@ -374,10 +480,7 @@ fn imports(code: &str, queries: &[Typed], has_routes: bool, settings: &Settings)
 
     let mut own: BTreeSet<String> = types
         .iter()
-        .filter_map(|ty| match ty {
-            RustType::Enum(name) => Some(name.clone()),
-            _ => None,
-        })
+        .filter_map(|ty| enum_name(ty).map(str::to_owned))
         .collect();
     if has_routes {
         own.insert("pool".into());
@@ -397,28 +500,10 @@ fn imports(code: &str, queries: &[Typed], has_routes: bool, settings: &Settings)
     text
 }
 
-/// The structs of a file that appear in the API docs.
-pub fn schemas(queries: &[Typed]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if queries.iter().any(|typed| typed.query.route.is_some()) {
-        for typed in queries {
-            if !typed.columns.is_empty() {
-                names.insert(typed.row_name());
-            }
-            if let Some(route) = typed.query.route.as_ref().filter(|route| route.has_body()) {
-                names.insert(typed.client_struct(route));
-            }
-        }
-    }
-    names
-}
-
-/// Without a name of its own, a struct appears with its whole Rust path.
-fn schema_name(file: &QueryFile, name: &str, settings: &Settings) -> String {
-    if settings.ambiguous.contains(name) {
-        format!("{}{name}", pascal_case(&file.name))
-    } else {
-        name.to_owned()
+fn enum_name(ty: &RustType) -> Option<&str> {
+    match ty {
+        RustType::Enum(name) => Some(name),
+        _ => None,
     }
 }
 
@@ -654,7 +739,8 @@ fn write_handler(
         code.push_str("    };\n");
     }
 
-    let call = format!("{name}(pool(depot)?{argument}).await?");
+    // A variable in here can have the same name as the query.
+    let call = format!("self::{name}(pool(depot)?{argument}).await?");
     let _ = match typed.query.returns {
         Some(Returns::Many) => writeln!(code, "    Ok(Json({call}))"),
         Some(Returns::One) => {
@@ -836,9 +922,22 @@ pub fn root(
 
     let mut problems = Vec::new();
     for (name, definition) in enums {
+        if rust_name(name).as_ref() != Some(name)
+            || TAKEN.contains(&name.as_str())
+            || TAKEN_IN_ROOT.contains(&name.as_str())
+        {
+            problems.push(format!(
+                "the type {} cannot become a Rust enum called {name:?}. Cast it to text",
+                definition.name
+            ));
+        }
         let mut variants = BTreeSet::new();
         let (derive, attribute) = if has_routes {
-            ("ToSchema, ", format!("#[salvo(schema(name = {name:?}))]\n"))
+            let schema = settings.schemas.of_enum(name);
+            (
+                "ToSchema, ",
+                format!("#[salvo(schema(name = {schema:?}))]\n"),
+            )
         } else {
             ("", String::new())
         };

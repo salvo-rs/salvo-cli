@@ -22,6 +22,8 @@ impl Sql {
         let mut text = String::with_capacity(source.len());
         let mut params: Vec<Param> = Vec::new();
         let mut rest = source;
+        // The brackets that are open, because `a[1:b]` is a slice and has no parameter.
+        let mut open = Vec::new();
         while let Some(char) = rest.chars().next() {
             let after_word = text.ends_with(is_word);
             let length = match char {
@@ -38,7 +40,9 @@ impl Sql {
                     None => bail!("use `:name` for parameters instead of `$1`"),
                 },
                 ':' if rest.starts_with("::") => 2,
-                ':' if rest[1..].starts_with(is_word_start) => {
+                ':' if rest[1..].starts_with(is_word_start)
+                    && !(open.last() == Some(&'[') && ends_with_operand(&text)) =>
+                {
                     let name = word(&rest[1..]);
                     rest = &rest[1 + name.len()..];
                     let optional = rest.starts_with('?');
@@ -55,7 +59,16 @@ impl Sql {
                     text.push_str(&format!("${}", index + 1));
                     continue;
                 }
-                _ => char.len_utf8(),
+                _ => {
+                    match char {
+                        '[' | '(' => open.push(char),
+                        ']' | ')' => {
+                            open.pop();
+                        }
+                        _ => {}
+                    }
+                    char.len_utf8()
+                }
             };
             text.push_str(&rest[..length]);
             rest = &rest[length..];
@@ -73,6 +86,22 @@ impl Sql {
         let start = self.text[..offset].rfind('\n').map_or(0, |at| at + 1);
         self.text[start..].lines().next().unwrap_or("").trim()
     }
+}
+
+/// Whether the text ends with a value, so that a colon after it separates the bounds of a slice.
+fn ends_with_operand(text: &str) -> bool {
+    let text = text.trim_end();
+    let start = text.trim_end_matches(is_word).len();
+    let word = &text[start..];
+    if word.is_empty() {
+        return text.ends_with([')', ']', '\'', '"']);
+    }
+    ![
+        "all", "and", "any", "between", "case", "else", "from", "ilike", "in", "is", "like", "not",
+        "or", "select", "some", "then", "when", "where",
+    ]
+    .iter()
+    .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
 fn is_word_start(char: char) -> bool {
@@ -125,11 +154,12 @@ fn comment(text: &str) -> usize {
 
 /// `$$ … $$` or `$tag$ … $tag$`.
 fn dollar_quoted(text: &str) -> Option<usize> {
-    let tag = word(&text[1..]);
-    let open = &text[..tag.len() + 2.min(text.len() - tag.len())];
-    if !open.ends_with('$') || open.len() < 2 || tag.starts_with(|c: char| c.is_ascii_digit()) {
+    let tag = &text[1..1 + text[1..].find('$')?];
+    let is_tag = |c: char| c.is_alphanumeric() || c == '_';
+    if !tag.chars().all(is_tag) || tag.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
+    let open = &text[..tag.len() + 2];
     let end = text[open.len()..].find(open);
     Some(end.map_or(text.len(), |end| end + 2 * open.len()))
 }
@@ -167,6 +197,8 @@ mod tests {
             "select $$ :a $$, $tag$ :a $$ $tag$",
             "select '时间 :a'",
             "select data ? 'key', a[1:2] from t",
+            "select $é$ :a $é$, $größe$ :a $größe$",
+            "select a[1:upper], a[lower:upper], a[f(1) :upper], b[1][x:y] from t",
         ] {
             assert_eq!(parse(source), (source.to_owned(), vec![]), "{source}");
         }
@@ -175,8 +207,32 @@ mod tests {
     }
 
     #[test]
+    fn finds_parameters_in_brackets() {
+        for (source, expected) in [
+            ("select a[:n]", "select a[$1]"),
+            ("select a[1::n]", "select a[1::n]"),
+            ("select a[:n:upper] from t", "select a[$1:upper] from t"),
+            ("select a[1: :n]", "select a[1: $1]"),
+            (
+                "select array[1, :n, x + :n] from t",
+                "select array[1, $1, x + $1] from t",
+            ),
+            (
+                "select a[(select b from t limit :n)]",
+                "select a[(select b from t limit $1)]",
+            ),
+            (
+                "select array[case when x then :n else :n end]",
+                "select array[case when x then $1 else $1 end]",
+            ),
+        ] {
+            assert_eq!(parse(source).0, expected);
+        }
+    }
+
+    #[test]
     fn rejects_numbered_parameters() {
-        for source in ["select $1", "select $", "select 1 + $"] {
+        for source in ["select $1", "select $1 + $2", "select $", "select 1 + $"] {
             assert!(Sql::parse(source).is_err(), "{source}");
         }
     }

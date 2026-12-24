@@ -34,6 +34,13 @@ pub fn declares(source: &str, name: &str) -> Result<bool> {
         .any(|item| matches!(item, syn::Item::Mod(item) if item.ident == name)))
 }
 
+/// Whether the module's code is right here, as in `mod x { … }`, so that no file belongs to it.
+pub fn is_inline(source: &str, name: &str) -> Result<bool> {
+    Ok(syn::parse_file(source)?.items.iter().any(
+        |item| matches!(item, syn::Item::Mod(item) if item.ident == name && item.content.is_some()),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

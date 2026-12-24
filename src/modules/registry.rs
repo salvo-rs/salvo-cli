@@ -17,6 +17,8 @@ struct Builtin;
 
 pub struct Module {
     pub manifest: Manifest,
+    /// The text of `module.toml`.
+    pub manifest_source: String,
     pub source: String,
 }
 
@@ -97,6 +99,7 @@ impl Module {
         Ok(Self {
             manifest: toml_edit::de::from_str(&manifest)
                 .with_context(|| format!("{name}/module.toml is invalid"))?,
+            manifest_source: manifest,
             source,
         })
     }

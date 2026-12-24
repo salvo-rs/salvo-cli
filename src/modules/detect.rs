@@ -31,6 +31,8 @@ pub struct Dependency {
     pub req: VersionReq,
     pub features: Vec<String>,
     pub uses_default_features: bool,
+    /// Only there when a feature of the project turns it on.
+    pub optional: bool,
     /// `None` for `[dependencies]`.
     pub kind: Option<String>,
     rename: Option<String>,

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use semver::{Version, VersionReq};
+use semver::{Op, Version, VersionReq};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use super::Failure;
@@ -11,17 +11,25 @@ use super::detect::{Package, Workspace};
 use super::plan::Plan;
 use super::registry::Dependency;
 
-/// Fails with every version conflict at once, before anything is planned.
-pub fn check_versions<'a>(
+/// Fails with everything at once that the project's own entries make impossible, before anything is
+/// planned. The flag says whether only the tests need the crate.
+pub fn check<'a>(
     package: &Package,
-    wanted: impl Iterator<Item = (&'a String, &'a Dependency)>,
+    wanted: impl Iterator<Item = (&'a String, &'a Dependency, bool)>,
 ) -> Result<()> {
     let mut problems: Vec<_> = wanted
-        .flat_map(|(name, wanted)| {
-            package
-                .dependencies(name)
-                .filter_map(move |found| conflict(name, &found.req, wanted))
+        .flat_map(|(name, wanted, dev)| {
+            package.dependencies(name).flat_map(move |found| {
+                let optional = (found.optional && !dev).then(|| {
+                    format!(
+                        "{name} is optional here, but the added code always needs it. \
+                         Remove `optional = true` in Cargo.toml"
+                    )
+                });
+                [conflict(name, &found.req, wanted), optional]
+            })
         })
+        .flatten()
         .collect();
     problems.sort();
     problems.dedup();
@@ -43,7 +51,10 @@ pub fn require(
 ) -> Result<Option<String>> {
     let available: Vec<_> = package
         .dependencies(name)
-        .filter(|found| found.kind.is_none() || (dev && found.kind.as_deref() == Some("dev")))
+        .filter(|found| match found.kind.as_deref() {
+            None => !found.optional,
+            Some(kind) => dev && kind == "dev",
+        })
         .collect();
     let missing: Vec<&str> = wanted
         .features
@@ -65,7 +76,7 @@ pub fn require(
     } else {
         "dependencies"
     };
-    let mut manifest = read_manifest(plan, &package.manifest_path)?;
+    let manifest = read_manifest(plan, &package.manifest_path)?;
     let mut entry = match declared(&manifest, table, name) {
         Some(entry) => entry,
         // A dev-dependency repeats where the crate comes from and adds only features.
@@ -81,6 +92,8 @@ pub fn require(
     };
     add_features(&mut entry, &missing)?;
 
+    // Again, because a new entry in `[workspace.dependencies]` may have changed this very file.
+    let mut manifest = read_manifest(plan, &package.manifest_path)?;
     let item = manifest
         .entry(table)
         .or_insert_with(|| Item::Table(Table::new()));
@@ -99,19 +112,32 @@ pub fn require(
 
 fn conflict(name: &str, required: &VersionReq, wanted: &Dependency) -> Option<String> {
     // `*`, git and path dependencies name no version to check.
-    let lowest = required.comparators.first()?;
-    let mut version = Version::new(
-        lowest.major,
-        lowest.minor.unwrap_or(0),
-        lowest.patch.unwrap_or(0),
-    );
-    version.pre = lowest.pre.clone();
-    (!wanted.supports.matches(&version)).then(|| {
+    let lowest = (!required.comparators.is_empty()).then(|| lowest(required))?;
+    (!wanted.supports.matches(&lowest)).then(|| {
         format!(
             "{name} is {required} here, the module needs {}",
             wanted.supports
         )
     })
+}
+
+/// The lowest version that a requirement allows, or 0.0.0 if it only names an upper limit.
+fn lowest(required: &VersionReq) -> Version {
+    let limits = required.comparators.iter().filter_map(|item| {
+        let mut version =
+            Version::new(item.major, item.minor.unwrap_or(0), item.patch.unwrap_or(0));
+        version.pre = item.pre.clone();
+        match (item.op, item.minor, item.patch) {
+            (Op::Less | Op::LessEq, ..) => return None,
+            // `>1` starts at 2.0.0, and `>1.2` at 1.3.0.
+            (Op::Greater, None, _) => version.major += 1,
+            (Op::Greater, _, None) => version.minor += 1,
+            (Op::Greater, ..) if version.pre.is_empty() => version.patch += 1,
+            _ => {}
+        }
+        Some(version)
+    });
+    limits.max().unwrap_or(Version::new(0, 0, 0))
 }
 
 fn unsupported(problems: &str) -> anyhow::Error {
@@ -215,5 +241,39 @@ fn put(table: &mut dyn TableLike, name: &str, mut entry: InlineTable) {
         *item = Item::Value(new);
     } else {
         *item = new;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_everything_a_requirement_says() {
+        let wanted = Dependency {
+            version: "2.0.0-rc.3".into(),
+            supports: VersionReq::parse(">=2.0.0-rc.3, <3").unwrap(),
+            features: Vec::new(),
+        };
+        for (required, fits) in [
+            ("2.0.0-rc.3", true),
+            ("=2.0.0-rc.4", true),
+            ("2", true),
+            ("2.*", true),
+            ("*", true),
+            (">1", true),
+            (">=2, <2.5", true),
+            ("<2.5, >=2", true),
+            ("1.3", false),
+            ("<2", false),
+            ("<=2.0", false),
+            (">1.2", false),
+            (">=1, <3", false),
+            ("2.0.0-rc.2", false),
+            ("3", false),
+        ] {
+            let conflict = conflict("salvo", &VersionReq::parse(required).unwrap(), &wanted);
+            assert_eq!(conflict.is_none(), fits, "{required}");
+        }
     }
 }

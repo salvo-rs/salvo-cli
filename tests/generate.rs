@@ -505,6 +505,84 @@ fn small_projects_compile_without_warnings() {
     cargo(&root, &["check"], &url);
 }
 
+/// Names that are fine, although the code around them uses the same ones.
+#[test]
+#[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
+fn similar_names_and_routes_get_along() {
+    let database = Database::new(
+        "names",
+        &format!("{SCHEMA}create type error as enum ('a');"),
+    );
+    let teams = r#"
+[query]
+route = "GET /teams"
+returns = "many"
+row = "Team"
+sql = "select id, name from teams where name = :name"
+
+[params]
+route = "POST /teams"
+returns = "one"
+row = "TeamsTeam"
+sql = "insert into teams (id, name) values (:id, :name) returning id"
+
+[body]
+route = "PATCH /teams/{id}"
+returns = "one"
+row = "ErrorDetail"
+sql = "update teams set name = :name where id = :id returning name, 'a'::error as error"
+
+[row]
+route = "GET /teams/{number:num}"
+returns = "one"
+sql = "select :number::int8 as number, (array[1, 2, 3])[1: :number::int] as first"
+
+[pool_of]
+route = "GET /teams/{code|[a-z]{3}}"
+returns = "one"
+sql = "select :code::text as code"
+"#;
+    let other = "[list]\nroute = 'GET /other'\nreturns = 'many'\nrow = 'Team'\nsql = 'select name from teams'\n";
+    let root = demo(&[("queries/teams.toml", teams), ("queries/other.toml", other)]);
+    let url = database.url();
+    succeed(&root, &["generate", "--database-url", &url]);
+
+    let code: String = ["mod", "teams", "other"]
+        .map(|name| read(&root, &format!("src/queries/{name}.rs")))
+        .concat();
+    let mut schemas: Vec<&str> = code
+        .split("schema(name = \"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    schemas.sort_unstable();
+    assert_eq!(
+        schemas,
+        [
+            "BodyBody",
+            "Error2",
+            "OtherTeam",
+            "ParamsParams",
+            "PoolOfRow",
+            "RowRow",
+            "TeamsErrorDetail",
+            "TeamsTeam",
+            "TeamsTeam2",
+        ]
+    );
+
+    // Salvo reads the paths when the router is built.
+    write(
+        root.path(),
+        "src/tests.rs",
+        "#[test]\nfn paths() {\n    let runtime = tokio::runtime::Runtime::new().unwrap();\n    \
+         let _guard = runtime.enter();\n    \
+         crate::app(sqlx::PgPool::connect_lazy(\"postgres://localhost\").unwrap());\n}\n",
+    );
+    cargo(&root, &["check"], &url);
+    cargo(&root, &["test", "paths"], &url);
+}
+
 #[test]
 #[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
 fn every_wrong_query_is_explained_at_once() {
@@ -541,10 +619,6 @@ fn every_wrong_query_is_explained_at_once() {
             "is not a uuid",
         ),
         (
-            "returns = 'one'\nrow = 'Uuid'\nsql = 'select id from users'",
-            "the name Uuid is taken",
-        ),
-        (
             "sql = 'delete from users; delete from orders'",
             "multiple commands",
         ),
@@ -564,24 +638,64 @@ fn every_wrong_query_is_explained_at_once() {
             .lines()
             .find(|line| line.starts_with(&format!("queries/bad.toml [q{index}]: ")))
             .unwrap_or_default();
-        // Names are only compared once every query makes sense to the database.
-        if !expected.contains("is taken") {
-            assert!(
-                line.contains(expected),
-                "expected {expected} in {line:?}\n{message}"
-            );
-        }
+        assert!(
+            line.contains(expected),
+            "expected {expected} in {line:?}\n{message}"
+        );
     }
     assert_eq!(before, snapshot(root.path()));
 
-    let taken = "[q]\nreturns = 'one'\nrow = 'Uuid'\nsql = 'select id from users'\n";
-    let root = demo(&[("queries/bad.toml", taken)]);
-    let (_, json) = salvo(&root, &["generate", "--database-url", &database.url()]);
-    assert!(
-        json["error"]["message"]
-            .to_string()
-            .contains("the name Uuid is taken")
+    // Names are only compared once every query makes sense to the database.
+
+    execute(
+        &database.url(),
+        "create type query_error as enum ('a'); create type \"1_status\" as enum ('a');",
     );
+    let clashes = r#"
+[a]
+returns = "one"
+row = "Uuid"
+sql = "select id from users"
+
+[b]
+returns = "one"
+row = "Vec"
+sql = "select name from users"
+
+[c]
+returns = "one"
+row = "UserRole"
+sql = "select name from users"
+
+[d]
+returns = "one"
+sql = "select role from users"
+
+[e]
+route = "DELETE /users"
+sql = "delete from users"
+
+[handle_e]
+sql = "delete from users"
+
+[f]
+returns = "one"
+sql = "select 'a'::query_error as x, 'a'::\"1_status\" as y"
+"#;
+    let root = demo(&[("queries/bad.toml", clashes)]);
+    let (_, json) = salvo(&root, &["generate", "--database-url", &database.url()]);
+    let message = json["error"]["message"].as_str().unwrap();
+    for expected in [
+        "[a]: the name Uuid is taken",
+        "[b]: the name Vec is taken",
+        "[c]: the name UserRole is taken",
+        "[handle_e]: the handler of [e] has this name",
+        "the type query_error cannot become a Rust enum",
+        "1_status",
+    ] {
+        assert!(message.contains(expected), "no {expected} in\n{message}");
+    }
+    assert_eq!(message.lines().count(), 6, "{message}");
 }
 
 #[test]
@@ -626,7 +740,7 @@ fn explains_what_it_needs_before_it_starts() {
     write(
         root.path(),
         ".env",
-        "DATABASE_URL=\"postgres://me:hidden@127.0.0.1:1/x\"\n",
+        "DATABASE_URL=\"postgres://me:hidden@127.0.0.1:1/x\" # local\n",
     );
     let (name, message) = code(&root, &["generate"]);
     assert_eq!(name, "DATABASE_UNAVAILABLE");

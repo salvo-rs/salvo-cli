@@ -8,12 +8,12 @@ use anyhow::Result;
 use super::plan::Plan;
 use super::registry::EnvVar;
 
-/// Returns `true` when nothing is left to do: the variable is optional, already in `.env`, or was
-/// generated.
+/// Returns `true` when nothing is left to do: the variable is optional, has a value in `.env`, or
+/// was generated.
 pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     let example = root.join(".env.example");
     let text = plan.read(&example)?.unwrap_or_default();
-    if !has(&text, &variable.name) {
+    if !declares(&text, &variable.name) {
         plan.write(example, append(text, variable, ""))?;
     }
     if variable.optional {
@@ -24,8 +24,9 @@ pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     let Some(text) = plan.read(&env)? else {
         return Ok(false);
     };
-    if has(&text, &variable.name) {
-        return Ok(true);
+    if declares(&text, &variable.name) {
+        // Copied from `.env.example`, but not filled in.
+        return Ok(get(&text, &variable.name).is_none_or(|value| !value.is_empty()));
     }
     if !variable.generate || !is_private(root) {
         return Ok(false);
@@ -35,22 +36,21 @@ pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     Ok(true)
 }
 
-fn has(text: &str, name: &str) -> bool {
-    get(text, name).is_some()
-}
-
-/// The value as written, without surrounding quotes.
-pub fn get<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
+/// Also when the value is a placeholder that is not valid, like `<your key>`.
+fn declares(text: &str, name: &str) -> bool {
+    text.lines().any(|line| {
         let line = line.trim_start();
         let line = line.strip_prefix("export ").unwrap_or(line);
-        let (key, value) = line.split_once('=')?;
-        let value = value.trim();
-        let unquoted = ['"', '\'']
-            .into_iter()
-            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote));
-        (key.trim() == name).then_some(unquoted.unwrap_or(value))
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == name)
     })
+}
+
+/// The value as the project will see it, without quotes and comments.
+pub fn get(text: &str, name: &str) -> Option<String> {
+    dotenvy::from_read_iter(text.as_bytes())
+        .flatten()
+        .find_map(|(key, value)| (key == name).then_some(value))
 }
 
 fn append(mut text: String, variable: &EnvVar, value: &str) -> String {
@@ -64,10 +64,10 @@ fn append(mut text: String, variable: &EnvVar, value: &str) -> String {
     text
 }
 
-/// Whether a secret in `.env` stays out of Git.
+/// Whether a secret in `.env` stays out of Git. Without a repository nobody knows yet.
 fn is_private(root: &Path) -> bool {
     let Ok(repository) = git2::Repository::discover(root) else {
-        return true;
+        return false;
     };
     let file = root.join(".env");
     let tracked = repository.workdir().is_none_or(|directory| {
@@ -91,4 +91,21 @@ fn random_hex() -> Result<String> {
         let _ = write!(hex, "{byte:02x}");
         hex
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_values_like_the_project_does() {
+        let text = "# A=comment\nA=\"x # y\" # local\nexport B='q'\nC=\nD=1 # one\nE=<your key>\nA=second\n";
+        let value = |name| get(text, name);
+        assert_eq!(value("A").as_deref(), Some("x # y"));
+        assert_eq!(value("B").as_deref(), Some("q"));
+        assert_eq!(value("C").as_deref(), Some(""));
+        assert_eq!(value("D").as_deref(), Some("1"));
+        assert_eq!(value("E"), None);
+        assert!(declares(text, "E") && !declares(text, "F") && !declares("#G=1", "G"));
+    }
 }

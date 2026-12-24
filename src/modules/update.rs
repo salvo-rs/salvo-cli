@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::add::{FileChange, file_changes, require};
-use super::config::{Config, Installed, original_path};
+use super::config::{Config, Installed, original_manifest_path, original_path};
 use super::detect::Workspace;
 use super::plan::Plan;
 use super::registry::Module;
@@ -52,6 +52,8 @@ struct ModuleUpdate {
 #[serde(rename_all = "snake_case")]
 enum Status {
     UpToDate,
+    /// The file has nothing new, but the module needs other crates, features or variables now.
+    Requirements,
     /// There were no local changes, so the file is now the registry's version.
     Updated,
     /// The file has both the local and the new changes.
@@ -77,7 +79,16 @@ pub fn run(args: &Args) -> Result<Report> {
         let from = installed.from.as_ref().map(|from| root.join(from));
         let latest = Module::load(name, from.as_deref())?;
         let original = plan.read(&original_path(&root, name))?.unwrap_or_default();
-        let status = update(&mut plan, &root, name, installed, &latest.source)?;
+        let mut status = update(&mut plan, &root, name, installed, &latest.source)?;
+        let manifest_path = original_manifest_path(&root, name);
+        let manifest = plan.read(&manifest_path)?.unwrap_or_default();
+        if manifest.replace("\r\n", "\n") != latest.manifest_source.replace("\r\n", "\n") {
+            plan.write(manifest_path, latest.manifest_source)?;
+            if status == Status::UpToDate {
+                status = Status::Requirements;
+            }
+        }
+        // Only then, because the project may have moved on from what the module once needed.
         if status != Status::UpToDate {
             let requirements = require(&mut plan, &root, &workspace, package, &latest.manifest)?;
             report.dependencies.extend(requirements.dependencies);
@@ -190,6 +201,7 @@ impl Display for Report {
         for (index, module) in self.modules.iter().enumerate() {
             let status = match module.status {
                 Status::UpToDate => "up to date",
+                Status::Requirements => "requirements updated",
                 Status::Updated => "updated",
                 Status::Merged => "merged with your changes",
                 Status::Conflict => "CONFLICT",

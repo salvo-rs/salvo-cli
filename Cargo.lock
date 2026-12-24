@@ -1559,6 +1559,7 @@ dependencies = [
  "clap",
  "dialoguer",
  "diffy",
+ "dotenvy",
  "getrandom 0.4.4",
  "git2",
  "liquid",

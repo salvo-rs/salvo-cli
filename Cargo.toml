@@ -20,6 +20,7 @@ anyhow = "1.0.105"
 base64 = "0.23"
 clap = { version = "4.6.10", features = ["derive"] }
 dialoguer = "0.12.1"
+dotenvy = "0.15.7"
 diffy = "0.5.2"
 getrandom = { version = "0.4", features = ["std"] }
 git2 = "0.21.0"

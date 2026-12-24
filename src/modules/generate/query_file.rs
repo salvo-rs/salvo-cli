@@ -83,14 +83,11 @@ impl Route {
         let mut params = Vec::new();
         let mut rest = path;
         while let Some(start) = rest.find('{') {
-            let Some(length) = rest[start..].find('}') else {
+            let Some(param) = PathParam::parse(&rest[start..]) else {
                 bail!("the path of the route has an unclosed brace");
             };
-            // `{*rest}`, `{id:num}` and `{id|[0-9]+}` are Salvo's other forms.
-            let inner = rest[start + 1..start + length].trim_start_matches(['*', '+', '?']);
-            let name = inner.split([':', '|']).next().unwrap_or("");
-            params.push(name.to_owned());
-            rest = &rest[start + length + 1..];
+            params.push(param.name.to_owned());
+            rest = &rest[start + param.length..];
         }
         Ok(Self {
             method: method.to_owned(),
@@ -103,29 +100,33 @@ impl Route {
         matches!(self.method.as_str(), "POST" | "PUT" | "PATCH")
     }
 
-    /// Two routes with the same shape answer the same requests.
+    /// The path without the names of its parameters. Two routes with the same shape answer the same
+    /// requests.
     pub fn shape(&self) -> String {
-        let segments = self.path.trim_matches('/').split('/');
-        let segments = segments.map(|segment| if segment.contains('{') { "{}" } else { segment });
-        format!(
-            "{} /{}",
-            self.method,
-            segments.collect::<Vec<_>>().join("/")
-        )
+        let mut shape = format!("{} /", self.method);
+        let mut rest = self.path.trim_matches('/');
+        while let Some(start) = rest.find('{') {
+            let Some(param) = PathParam::parse(&rest[start..]) else {
+                break;
+            };
+            shape.push_str(&rest[..start]);
+            shape.push_str(&format!("{{{}{}}}", param.wildcard, param.constraint));
+            rest = &rest[start + param.length..];
+        }
+        shape + rest
     }
 
     /// Whether this route, when it comes first, takes requests that are meant for `other`.
     pub fn hides(&self, other: &Self) -> bool {
-        let mut segments = self.path.trim_matches('/').split('/');
-        let mut others = other.path.trim_matches('/').split('/');
+        let mut segments = self::segments(&self.path).into_iter();
+        let mut others = self::segments(&other.path).into_iter();
         self.method == other.method
             && loop {
                 match (segments.next(), others.next()) {
                     (Some(segment), Some(_)) if segment.starts_with("{*") => break true,
                     (Some(segment), Some(other)) => {
                         // `{id:num}` might not match, so give it the benefit of the doubt.
-                        let any = segment.starts_with('{') && !segment.contains([':', '|']);
-                        if !any && segment != other {
+                        if !takes_anything(segment) && segment != other {
                             break false;
                         }
                     }
@@ -137,16 +138,83 @@ impl Route {
 
     /// Sorts `users/me` before `users/{id}`, because Salvo takes the first route that matches.
     pub fn order(path: &str) -> Vec<(u8, &str)> {
-        path.trim_matches('/')
-            .split('/')
+        segments(path)
+            .into_iter()
             .map(|segment| match segment {
                 _ if segment.starts_with("{*") => (3, segment),
-                _ if segment.starts_with('{') && !segment.contains([':', '|']) => (2, segment),
+                _ if takes_anything(segment) => (2, segment),
                 _ if segment.contains('{') => (1, segment),
                 _ => (0, segment),
             })
             .collect()
     }
+}
+
+/// `{id}`, or one of Salvo's other forms: `{*rest}`, `{id:num}` and `{id|[0-9]+}`.
+struct PathParam<'a> {
+    wildcard: &'a str,
+    name: &'a str,
+    /// With the `:` or `|`.
+    constraint: &'a str,
+    /// Including the braces.
+    length: usize,
+}
+
+impl<'a> PathParam<'a> {
+    /// Reads the one at the start of the text. A regular expression can have braces of its own.
+    fn parse(text: &'a str) -> Option<Self> {
+        let mut depth = 0;
+        let mut escaped = false;
+        let end = text.find(|c: char| {
+            match c {
+                _ if escaped => {}
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            escaped = c == '\\' && !escaped;
+            depth == 0
+        })?;
+        let inner = &text[1..end];
+        let named = inner.trim_start_matches(['*', '+', '?']);
+        let (wildcard, _) = inner.split_at(inner.len() - named.len());
+        let (name, constraint) = named.split_at(named.find([':', '|']).unwrap_or(named.len()));
+        Some(Self {
+            wildcard,
+            name,
+            constraint,
+            length: end + 1,
+        })
+    }
+}
+
+/// Splits a path at the slashes outside of braces.
+fn segments(path: &str) -> Vec<&str> {
+    let mut rest = path.trim_matches('/');
+    let mut segments = Vec::new();
+    let mut length = 0;
+    while let Some(c) = rest[length..].chars().next() {
+        match c {
+            '/' => {
+                segments.push(&rest[..length]);
+                rest = &rest[length + 1..];
+                length = 0;
+            }
+            '{' => {
+                length += PathParam::parse(&rest[length..]).map_or(1, |param| param.length);
+            }
+            _ => length += c.len_utf8(),
+        }
+    }
+    segments.push(rest);
+    segments
+}
+
+/// Whether a segment is just `{id}`.
+fn takes_anything(segment: &str) -> bool {
+    segment.starts_with('{')
+        && PathParam::parse(segment)
+            .is_some_and(|param| param.length == segment.len() && param.constraint.is_empty())
 }
 
 impl QueryFile {
@@ -192,8 +260,11 @@ impl QueryFile {
 
 impl Query {
     fn new(name: &str, entry: Entry) -> Result<Self> {
-        if !is_snake_case(name) || ["pool", "router"].contains(&name) {
+        if !is_snake_case(name) {
             bail!("the name becomes a Rust function, use lowercase letters, digits and `_`");
+        }
+        if ["pool", "router"].contains(&name) {
+            bail!("the generated code has its own function `{name}`, choose another name");
         }
         if let Some(row) = &entry.row
             && (!row.starts_with(|c: char| c.is_ascii_uppercase())
@@ -276,9 +347,14 @@ mod tests {
 
     #[test]
     fn reads_names_from_every_form_of_path_parameter() {
-        let route = Route::parse("GET /a/{id}/{n:num}/{x|[a-z]+}/{**rest}").unwrap();
+        let route = Route::parse(r"GET /a/{id}/v{n:num}/{x|[a-z/]{2}\}}.json/{**rest}").unwrap();
         assert_eq!(route.params, ["id", "n", "x", "rest"]);
-        assert_eq!(route.shape(), "GET /a/{}/{}/{}/{}");
+        assert_eq!(route.shape(), r"GET /a/{}/v{:num}/{|[a-z/]{2}\}}.json/{**}");
+        assert_eq!(
+            segments(&route.path),
+            ["a", "{id}", "v{n:num}", r"{x|[a-z/]{2}\}}.json", "{**rest}"]
+        );
+        assert!(Route::parse("GET /a/{x|[a-z]{2}").is_err());
     }
 
     #[test]
@@ -316,6 +392,7 @@ mod tests {
         assert!(!hides("GET /users/{id}", "POST /users/me"));
         assert!(!hides("GET /users/{id}", "GET /users/{id}/orders"));
         assert!(!hides("GET /users/{id:num}", "GET /users/me"));
+        assert!(!hides("GET /users/{id}.json", "GET /users/me"));
     }
 
     #[test]

@@ -124,3 +124,8 @@ pub fn record(plan: &mut Plan, root: &Path, name: &str, installed: &Installed) -
 pub fn original_path(root: &Path, name: &str) -> PathBuf {
     root.join(".salvo").join(format!("{name}.rs"))
 }
+
+/// The module's `module.toml` as it was installed.
+pub fn original_manifest_path(root: &Path, name: &str) -> PathBuf {
+    root.join(".salvo").join(format!("{name}.toml"))
+}

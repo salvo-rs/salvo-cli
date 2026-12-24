@@ -158,6 +158,60 @@ fn unsupported_versions_leave_the_project_untouched() {
 }
 
 #[test]
+fn a_disabled_dependency_does_not_count() {
+    let root = single_crate(SALVO);
+    let manifest = read(&root, "Cargo.toml")
+        + "jsonwebtoken = { version = \"12\", features = [\"aws_lc_rs\"], optional = true }\n";
+    write(root.path(), "Cargo.toml", &manifest);
+    succeed(&root, &["init"]);
+    let before = snapshot(root.path());
+    let (code, error) = salvo(&root, &["add", "jwt-auth"]);
+    assert_eq!(code, 1);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("jsonwebtoken is optional here"),
+        "{message}"
+    );
+    assert_eq!(snapshot(root.path()), before);
+}
+
+/// The root manifest is also that of the crate, so both changes go into one file.
+#[test]
+fn a_crate_at_the_root_of_its_workspace_gets_both_entries() {
+    let root = single_crate(SALVO);
+    let manifest =
+        read(&root, "Cargo.toml") + "\n[workspace]\n\n[workspace.dependencies]\nserde = \"1\"\n";
+    write(root.path(), "Cargo.toml", &manifest);
+    succeed(&root, &["init"]);
+    succeed(&root, &["add", "jwt-auth"]);
+    let manifest = read(&root, "Cargo.toml");
+    let (own, shared) = manifest.split_once("[workspace.dependencies]").unwrap();
+    assert!(own.contains("jsonwebtoken = { workspace = true, features = [\"aws_lc_rs\"] }"));
+    assert!(shared.contains("\njsonwebtoken = \"12\"\n"), "{manifest}");
+    // Cargo agrees.
+    succeed(&root, &["diff"]);
+    succeed(&root, &["update"]);
+}
+
+#[test]
+fn a_module_written_inline_is_no_place_for_a_file() {
+    let root = single_crate(SALVO);
+    write(
+        root.path(),
+        "src/main.rs",
+        "mod error;\nmod hoops {\n    pub mod existing {}\n}\n\nfn main() {}\n",
+    );
+    succeed(&root, &["init"]);
+    let before = snapshot(root.path());
+    let (code, error) = salvo(&root, &["add", "jwt-auth"]);
+    assert_eq!(
+        (code, &error["error"]["code"]),
+        (1, &"INLINE_MODULE".into())
+    );
+    assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
 fn list_works_before_and_after_init() {
     let root = project(&[]);
     let find = |report: &Value, name: &str| {
@@ -199,6 +253,12 @@ fn errors_have_stable_codes() {
         (1, "INVALID_NAME".into())
     );
     assert_eq!(code(&["diff", "jwt-auth"]), (1, "NOT_INSTALLED".into()));
+    for name in ["r#type", "type", "a-b"] {
+        assert_eq!(
+            code(&["add", "jwt-auth", "--as", name]),
+            (1, "INVALID_NAME".into())
+        );
+    }
 }
 
 #[test]
@@ -226,6 +286,24 @@ fn a_generated_secret_goes_only_into_an_ignored_env_file() {
             assert!(env.starts_with("PORT=1\n"));
             assert!(!output.contains(secret));
         }
+    }
+}
+
+#[test]
+fn a_secret_that_is_not_there_yet_is_asked_for() {
+    // Without a repository nobody knows whether `.env` will be ignored. In the second project the
+    // variable was copied from `.env.example`.
+    for (repository, env) in [(false, "PORT=1\n"), (true, "PORT=1\nJWT_SECRET=\n")] {
+        let root = single_crate(SALVO);
+        if repository {
+            git2::Repository::init(root.path()).unwrap();
+            write(root.path(), ".gitignore", ".env\n");
+        }
+        write(root.path(), ".env", env);
+        succeed(&root, &["init"]);
+        let added = succeed(&root, &["add", "jwt-auth"]);
+        assert!(added["next"].to_string().contains("Set JWT_SECRET"));
+        assert_eq!(read(&root, ".env"), env);
     }
 }
 
@@ -298,6 +376,33 @@ fn update_replaces_an_unchanged_module_and_adds_new_requirements() {
     assert_eq!(read(&root, INSTALLED), read(&root, PUBLISHED));
     assert!(read(&root, "Cargo.toml").contains("hex = \"0.4\""));
     assert_eq!(status(&succeed(&root, &["update"])), "up_to_date");
+}
+
+#[test]
+fn update_brings_new_requirements_without_new_code() {
+    let root = with_own_registry();
+    edit(&root, INSTALLED, "log in first", "please log in");
+    edit(
+        &root,
+        "shared/jwt-auth/module.toml",
+        "[dev-dependencies]",
+        "hex = { version = \"0.4\", supports = \"^0.4\" }\n\n[dev-dependencies]",
+    );
+    let diff = &succeed(&root, &["diff"])["modules"][0];
+    assert_eq!(diff["upstream"], Value::Null);
+    let requirements = diff["upstream_requirements"].as_str().unwrap();
+    assert!(requirements.contains("+hex = "), "{requirements}");
+
+    let report = succeed(&root, &["update"]);
+    assert_eq!(report["modules"][0]["status"], "requirements");
+    assert_eq!(report["dependencies"], serde_json::json!(["hex"]));
+    assert!(read(&root, INSTALLED).contains("please log in"));
+
+    // Someone who then does without the crate is left alone.
+    edit(&root, "Cargo.toml", "hex = \"0.4\"\n", "");
+    let report = succeed(&root, &["update"]);
+    assert_eq!(report["modules"][0]["status"], "up_to_date");
+    assert!(!read(&root, "Cargo.toml").contains("hex"));
 }
 
 #[test]

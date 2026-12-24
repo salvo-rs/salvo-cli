@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::Outcome;
-use super::config::{Config, original_path};
+use super::config::{Config, original_manifest_path, original_path};
 use super::registry::Module;
 
 const HELP: &str = "\
@@ -41,6 +41,9 @@ struct ModuleDiff {
     /// What the registry changed since it was installed.
     #[serde(skip_serializing_if = "Option::is_none")]
     upstream: Option<String>,
+    /// The same for what the module needs, such as crates and environment variables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_requirements: Option<String>,
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -51,12 +54,14 @@ pub fn run(args: &Args) -> Result<Report> {
             let original = read(&original_path(&root, name))?;
             let current = read(&root.join(&installed.path))?;
             let from = installed.from.as_ref().map(|from| root.join(from));
-            let latest = Module::load(name, from.as_deref())?.source;
+            let latest = Module::load(name, from.as_deref())?;
+            let manifest = read(&original_manifest_path(&root, name))?;
             Ok(ModuleDiff {
                 name: name.clone(),
                 path: installed.path.clone(),
                 local: patch(&original, &current),
-                upstream: patch(&original, &latest),
+                upstream: patch(&original, &latest.source),
+                upstream_requirements: patch(&manifest, &latest.manifest_source),
             })
         })
         .collect::<Result<_>>()?;
@@ -91,7 +96,17 @@ impl Display for Report {
             }
             match &module.upstream {
                 Some(patch) => write!(f, "\n\nNew in the registry:\n{}", patch.trim_end())?,
-                None => write!(f, "\n  nothing new in the registry")?,
+                None if module.upstream_requirements.is_none() => {
+                    write!(f, "\n  nothing new in the registry")?;
+                }
+                None => {}
+            }
+            if let Some(patch) = &module.upstream_requirements {
+                write!(
+                    f,
+                    "\n\nNew requirements in the registry:\n{}",
+                    patch.trim_end()
+                )?;
             }
         }
         Ok(())

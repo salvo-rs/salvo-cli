@@ -8,7 +8,6 @@ mod render;
 mod sql;
 mod types;
 
-use std::collections::BTreeSet;
 use std::fmt::{self, Display};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,7 @@ use serde::Serialize;
 
 use self::postgres::Database;
 use self::query_file::{QueryFile, Route};
-use self::render::{Login, MARKER, Settings, Typed};
+use self::render::{Login, MARKER, Schemas, Settings, Typed};
 use self::types::{Enums, RustType};
 use super::add::{self, FileChange, declare_module, file_changes, relative, rust_path};
 use super::config::{Config, Installed};
@@ -73,7 +72,9 @@ Keys:
 
 Types come from the database in DATABASE_URL, which needs the current schema. Queries are prepared
 there but never executed. End a column alias with `!` or `?` to overrule whether it can be null, as in
-`sum(price) as "total!"`.
+`sum(price) as "total!"`. An array becomes a `Vec<T>` and must not contain null: collect with
+`array_agg(x) filter (where x is not null)`. In a slice, put a space between the colon and a
+parameter: `tags[1: :last]`.
 
 Settings in salvo.toml, all optional:
   [generate]
@@ -174,7 +175,7 @@ pub fn run(args: &Args) -> Result<Report> {
         } else {
             None
         },
-        ambiguous: ambiguous_schemas(&typed, &enums),
+        schemas: Schemas::new(&files, &typed, &enums),
     };
 
     let output = package.directory().join(&config.generate.output);
@@ -335,7 +336,7 @@ fn database_url(args: &Args, root: &Path, package: &Package) -> Result<String> {
             .into_iter()
             .find_map(|directory| {
                 let text = std::fs::read_to_string(directory.join(".env")).ok()?;
-                env_file::get(&text, "DATABASE_URL").map(str::to_owned)
+                env_file::get(&text, "DATABASE_URL")
             })
     };
     let url = args
@@ -384,13 +385,6 @@ async fn describe<'a>(
     } else {
         Err(invalid(&problems))
     }
-}
-
-/// Names in the API docs that need the name of their file to tell them apart.
-fn ambiguous_schemas(typed: &[Vec<Typed>], enums: &Enums) -> BTreeSet<String> {
-    let mut seen: BTreeSet<String> = enums.keys().cloned().collect();
-    let names = typed.iter().flat_map(|queries| render::schemas(queries));
-    names.filter(|name| !seen.insert(name.clone())).collect()
 }
 
 /// The function that returns the id of the user who is logged in.
@@ -531,7 +525,18 @@ fn declare_output(plan: &mut Plan, package: &Package, parent: &Path, name: &str)
         let existing = candidates.iter().find(|path| path.is_file());
         existing.unwrap_or(&candidates[0]).clone()
     };
-    if declare::declares(&plan.read(&owner)?.unwrap_or_default(), name)? {
+    let source = plan.read(&owner)?.unwrap_or_default();
+    if declare::is_inline(&source, name)? {
+        return Err(Failure::error(
+            "INLINE_MODULE",
+            format!(
+                "{} already has the code of a `mod {name}`. Nothing was changed. \
+                 Set `output` under [generate] in salvo.toml to another directory",
+                owner.display()
+            ),
+        ));
+    }
+    if declare::declares(&source, name)? {
         return Ok(false);
     }
     declare_module(plan, package, parent, name)?;
@@ -622,7 +627,8 @@ fn require_crates<'a>(
         })
         .collect::<Result<_>>()?;
 
-    dependencies::check_versions(package, wanted.iter().map(|(name, wanted)| (name, wanted)))?;
+    let all = wanted.iter().map(|(name, wanted)| (name, wanted, false));
+    dependencies::check(package, all)?;
     let mut added = Vec::new();
     for (name, wanted) in &wanted {
         added.extend(dependencies::require(
