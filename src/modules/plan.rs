@@ -15,19 +15,28 @@ pub struct Plan {
 
 struct Change {
     before: Option<String>,
-    after: String,
+    /// `None` deletes the file.
+    after: Option<String>,
 }
 
 impl Plan {
     /// The file as it will be once the plan is applied. `None` if it does not exist.
     pub fn read(&self, path: &Path) -> Result<Option<String>> {
         match self.files.get(path) {
-            Some(change) => Ok(Some(change.after.clone())),
+            Some(change) => Ok(change.after.clone()),
             None => read_optional(path),
         }
     }
 
     pub fn write(&mut self, path: PathBuf, after: String) -> Result<()> {
+        self.change(path, Some(after))
+    }
+
+    pub fn delete(&mut self, path: PathBuf) -> Result<()> {
+        self.change(path, None)
+    }
+
+    fn change(&mut self, path: PathBuf, after: Option<String>) -> Result<()> {
         if let Some(change) = self.files.get_mut(&path) {
             change.after = after;
         } else {
@@ -37,12 +46,19 @@ impl Plan {
         Ok(())
     }
 
-    /// `(path, is_new)` for every file that changes.
-    pub fn changes(&self) -> impl Iterator<Item = (&Path, bool)> {
+    /// Every file that changes, with `create`, `edit` or `delete`.
+    pub fn changes(&self) -> impl Iterator<Item = (&Path, &'static str)> {
         self.files
             .iter()
-            .filter(|(_, change)| change.before.as_ref() != Some(&change.after))
-            .map(|(path, change)| (path.as_path(), change.before.is_none()))
+            .filter(|(_, change)| change.before != change.after)
+            .map(|(path, change)| {
+                let action = match (&change.before, &change.after) {
+                    (None, _) => "create",
+                    (_, None) => "delete",
+                    _ => "edit",
+                };
+                (path.as_path(), action)
+            })
     }
 
     /// Writes everything, or puts back what was there if a write fails.
@@ -50,7 +66,12 @@ impl Plan {
         let mut done = Vec::new();
         for (path, _) in self.changes() {
             done.push(path);
-            if let Err(error) = write(path, &self.files[path].after) {
+            let result = match &self.files[path].after {
+                Some(after) => write(path, after),
+                None => fs::remove_file(path)
+                    .with_context(|| format!("cannot delete {}", path.display())),
+            };
+            if let Err(error) = result {
                 for path in done {
                     let _ = match &self.files[path].before {
                         Some(before) => fs::write(path, before),

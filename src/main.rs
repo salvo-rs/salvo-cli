@@ -34,6 +34,8 @@ enum SubCommand {
     Diff(modules::diff::Args),
     /// Merge new registry versions into installed modules, keeping local changes
     Update(modules::update::Args),
+    /// Turn SQL in `queries/*.toml` into structs, query functions, handlers and routes
+    Generate(modules::generate::Args),
 }
 #[derive(Parser, Debug, Clone)]
 pub struct NewCmd {
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         SubCommand::Add(args) => modules::report(args.json, modules::add::run(&args)),
         SubCommand::Diff(args) => modules::report(args.json, modules::diff::run(&args)),
         SubCommand::Update(args) => modules::report(args.json, modules::update::run(&args)),
+        SubCommand::Generate(args) => modules::report(args.json, modules::generate::run(&args)),
     }
 }
 

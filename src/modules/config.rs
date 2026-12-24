@@ -23,13 +23,33 @@ pub struct Config {
     /// The error type handlers return, e.g. `crate::error::AppError`.
     pub error: Option<String>,
     /// The sqlx database: `postgres`, `mysql` or `sqlite`.
-    #[allow(
-        dead_code,
-        reason = "no module needs a database yet, but init records it"
-    )]
     pub database: Option<String>,
     #[serde(default)]
+    pub generate: Generate,
+    #[serde(default)]
     pub modules: BTreeMap<String, Installed>,
+}
+
+/// Settings for `salvo generate`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Generate {
+    /// Directory with the query files, relative to `salvo.toml`.
+    pub queries: String,
+    /// Directory for the generated code, relative to the crate.
+    pub output: String,
+    /// Function that returns the id of the user who is logged in: `fn(&Depot) -> Option<T>`.
+    pub login: Option<String>,
+}
+
+impl Default for Generate {
+    fn default() -> Self {
+        Self {
+            queries: "queries".into(),
+            output: "src/queries".into(),
+            login: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -37,11 +37,20 @@ pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
 }
 
 fn has(text: &str, name: &str) -> bool {
-    text.lines().any(|line| {
+    get(text, name).is_some()
+}
+
+/// The value as written, without surrounding quotes.
+pub fn get<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
         let line = line.trim_start();
         let line = line.strip_prefix("export ").unwrap_or(line);
-        line.split_once('=')
-            .is_some_and(|(key, _)| key.trim() == name)
+        let (key, value) = line.split_once('=')?;
+        let value = value.trim();
+        let unquoted = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote));
+        (key.trim() == name).then_some(unquoted.unwrap_or(value))
     })
 }
 

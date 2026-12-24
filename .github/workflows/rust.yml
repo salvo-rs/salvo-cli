@@ -57,6 +57,28 @@ jobs:
         env:
           SALVO_CLI_TEST_MYSQL_URL: mysql://scaffold:scaffold_test@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/scaffold_test
 
+  generate:
+    name: Generated API with Postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: generate_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt
+      - run: cargo test --locked --test generate -- --ignored --nocapture
+        env:
+          SALVO_CLI_TEST_POSTGRES_URL: postgres://postgres:generate_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+
   typos:
     name: Typos
     runs-on: ubuntu-latest

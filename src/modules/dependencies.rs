@@ -185,7 +185,17 @@ fn add_features(entry: &mut InlineTable, missing: &[&str]) -> Result<()> {
         .get_or_insert("features", Array::new())
         .as_array_mut()
         .context("`features` in Cargo.toml must be an array")?;
-    features.extend(missing.iter().copied());
+    // Something earlier in the same plan may have added some already.
+    let present: Vec<String> = features
+        .iter()
+        .filter_map(|feature| feature.as_str().map(str::to_owned))
+        .collect();
+    features.extend(
+        missing
+            .iter()
+            .copied()
+            .filter(|feature| !present.iter().any(|item| item == feature)),
+    );
     Ok(())
 }
 

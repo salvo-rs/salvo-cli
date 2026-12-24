@@ -1,4 +1,5 @@
-//! `salvo init`, `add`, `diff` and `update`: modules whose source lives in the user's project.
+//! The commands for existing projects: `salvo init`, `add`, `diff` and `update` for modules whose
+//! source lives in the user's project, and `generate` for code that comes from SQL.
 //!
 //! Every command prints one result to stdout, as text or with `--json` as a single JSON document.
 
@@ -15,6 +16,7 @@ mod dependencies;
 mod detect;
 pub mod diff;
 mod env_file;
+pub mod generate;
 pub mod init;
 mod plan;
 mod registry;

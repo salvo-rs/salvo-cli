@@ -117,10 +117,63 @@ does.
 Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` and
 `salvo update` can tell your changes from new ones.
 
+## Generate an API from SQL
+
+`salvo generate` turns SQL into the structs that go in and out, a function per query, handlers and a router. It works
+like sqlc, for [sqlx](https://github.com/launchbadge/sqlx) and Postgres. Write the queries in `queries/users.toml`:
+
+```toml
+[list_users]
+route = "GET /users"
+returns = "many"
+row = "User"
+sql = '''
+select id, name, bio from users
+where :keyword?::text is null or name ilike '%' || :keyword || '%'
+order by id desc limit least(coalesce(:limit?, 20), 100)
+'''
+
+[create_user]
+route = "POST /users"
+returns = "one"
+row = "User"
+params.id = "uuidv7"
+sql = "insert into users (id, name, bio) values (:id, :name, :bio?) returning id, name, bio"
+
+[my_orders]
+route = "GET /orders"
+returns = "many"
+params.user_id = "login"
+sql = "select id, amount from orders where user_id = :user_id"
+```
+
+```bash
+salvo generate            # writes src/queries/, reads types from the database in DATABASE_URL
+salvo generate --check    # for CI: fails if someone forgot to run it
+salvo generate --help     # every key, with examples
+```
+
+Then mount `queries::router(pool)`, or call `queries::users::create_user(&pool, &params)` yourself, also inside a
+transaction. A query without a `route` only gets the function.
+
+- `:name` is a parameter and `:name?` one that may be left out. Values come from the path, then from the query string
+  or the JSON body.
+- `params` marks values that the client must not choose: `"login"` is the id of the user who is logged in, `"uuidv7"` a
+  new id. If the table has `default uuidv7()` (Postgres 18), leave the id out of the SQL instead.
+- Types, including enums, and whether a column can be null come from the database. Queries are prepared there but never
+  executed. A column on the far side of an outer join becomes an `Option`, and so does an expression unless it is
+  known to have a value. End an alias with `!` or `?` to overrule that, as in `sum(price) as "total!"`.
+- A generated route is as open as its SQL. Filter by `:user_id` where a row belongs to a user, or add a hoop that
+  requires a login to the router of that file: `queries::orders::router(pool).hoop(require_auth)`.
+- Commit the generated code, but change the query file instead of the code. What is yours to edit is
+  `src/query_error.rs`, which decides what a failed request answers.
+
+Building the project needs no database.
+
 ### For scripts and AI agents
 
-These commands never prompt. With `--json` they print a single JSON document to stdout, including for errors:
-`{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
+`init`, `add`, `diff`, `update` and `generate` never prompt. With `--json` they print a single JSON document to stdout,
+including for errors: `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
 (explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way, `5` updated, with conflicts to
 resolve.
 

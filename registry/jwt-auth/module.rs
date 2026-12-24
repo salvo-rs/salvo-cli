@@ -11,6 +11,7 @@
 //!
 //! A token stays valid until it expires. To lock an account out sooner, look the user up in a hoop after `jwt_auth`.
 
+use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -118,6 +119,12 @@ pub fn claims(depot: &Depot) -> Result<&Claims, AuthError> {
     depot.get_typed().map_err(|_| AuthError::Unauthorized)
 }
 
+/// The caller's id in the type the user table has, e.g. `Uuid`. `salvo generate` calls this for `"login"` parameters.
+#[allow(dead_code)]
+pub fn user_id<T: FromStr>(depot: &Depot) -> Option<T> {
+    claims(depot).ok()?.sub.parse().ok()
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: ErrorDetail,
@@ -160,7 +167,7 @@ mod tests {
 
     #[handler]
     async fn whoami(depot: &mut Depot) -> String {
-        claims(depot).map_or("anonymous".into(), |claims| claims.sub.clone())
+        user_id(depot).unwrap_or("anonymous".into())
     }
 
     fn service() -> Service {

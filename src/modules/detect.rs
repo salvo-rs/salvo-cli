@@ -19,6 +19,7 @@ pub struct Workspace {
 pub struct Package {
     pub name: String,
     pub manifest_path: PathBuf,
+    pub edition: String,
     dependencies: Vec<Dependency>,
     targets: Vec<Target>,
 }
@@ -29,6 +30,7 @@ pub struct Dependency {
     name: String,
     pub req: VersionReq,
     pub features: Vec<String>,
+    pub uses_default_features: bool,
     /// `None` for `[dependencies]`.
     pub kind: Option<String>,
     rename: Option<String>,

@@ -73,10 +73,57 @@ pub fn run(args: &Args) -> Result<Report> {
         });
     }
 
-    let Module { manifest, source } = Module::load(&args.name, args.from.as_deref())?;
     let workspace = Workspace::load(&root)?;
+    let mut plan = Plan::default();
+    let installation = install(
+        &mut plan,
+        &root,
+        &config,
+        &workspace,
+        &args.name,
+        args.rename.as_deref(),
+        args.from.as_deref(),
+    )?;
+    if !args.dry_run {
+        plan.apply()?;
+    }
+    Ok(Report {
+        name: args.name.clone(),
+        status: if args.dry_run {
+            Status::DryRun
+        } else {
+            Status::Added
+        },
+        path: installation.path,
+        module: Some(installation.module),
+        files: file_changes(&plan, &root),
+        dependencies: installation.dependencies,
+        next: installation.next,
+    })
+}
+
+pub struct Installation {
+    /// Relative to `salvo.toml`.
+    pub path: String,
+    /// E.g. `crate::hoops::jwt_auth`.
+    pub module: String,
+    pub dependencies: Vec<String>,
+    pub next: Vec<String>,
+}
+
+/// Plans everything that adding a module involves.
+pub fn install(
+    plan: &mut Plan,
+    root: &Path,
+    config: &Config,
+    workspace: &Workspace,
+    name: &str,
+    rename: Option<&str>,
+    from: Option<&Path>,
+) -> Result<Installation> {
+    let Module { manifest, source } = Module::load(name, from)?;
     let package = workspace.package(&config.package)?;
-    let rust_name = args.rename.as_ref().unwrap_or(&manifest.module);
+    let rust_name = rename.unwrap_or(&manifest.module);
     if syn::parse_str::<syn::Ident>(rust_name).is_err() {
         return Err(Failure::error(
             "INVALID_NAME",
@@ -93,29 +140,24 @@ pub fn run(args: &Args) -> Result<Report> {
             "FILE_EXISTS",
             format!(
                 "{} already exists and was not added by salvo. Nothing was changed. \
-                 Pick another name with `--as`",
-                relative(&root, &target)
+                 Pick another name with `salvo add {name} --as <rust_name>`",
+                relative(root, &target)
             ),
         ));
     }
 
-    let mut plan = Plan::default();
-    let requirements = require(&mut plan, &root, &workspace, package, &manifest)?;
+    let requirements = require(plan, root, workspace, package, &manifest)?;
     plan.write(target.clone(), source.clone())?;
-    plan.write(original_path(&root, &args.name), source)?;
-    declare_module(&mut plan, package, &directory, rust_name)?;
-    let from = match &args.from {
-        Some(from) => Some(registry_path(&root, from)?),
-        None => None,
-    };
-    let path = relative(&root, &target);
+    plan.write(original_path(root, name), source)?;
+    declare_module(plan, package, &directory, rust_name)?;
+    let path = relative(root, &target);
     record(
-        &mut plan,
-        &root,
-        &args.name,
+        plan,
+        root,
+        name,
         &Installed {
             path: path.clone(),
-            from,
+            from: from.map(|from| registry_path(root, from)).transpose()?,
         },
     )?;
 
@@ -137,19 +179,9 @@ pub fn run(args: &Args) -> Result<Report> {
                 .replace("{name}", rust_name),
         )
     }));
-    if !args.dry_run {
-        plan.apply()?;
-    }
-    Ok(Report {
-        name: args.name.clone(),
-        status: if args.dry_run {
-            Status::DryRun
-        } else {
-            Status::Added
-        },
+    Ok(Installation {
         path,
-        module: Some(module),
-        files: file_changes(&plan, &root),
+        module,
         dependencies: requirements.dependencies,
         next,
     })
@@ -197,15 +229,20 @@ pub fn require<'a>(
 
 pub fn file_changes(plan: &Plan, root: &Path) -> Vec<FileChange> {
     plan.changes()
-        .map(|(path, is_new)| FileChange {
+        .map(|(path, action)| FileChange {
             path: relative(root, path),
-            action: if is_new { "create" } else { "edit" },
+            action,
         })
         .collect()
 }
 
 /// Declares the module in its directory, and that directory in the crate root if it is new.
-fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &str) -> Result<()> {
+pub fn declare_module(
+    plan: &mut Plan,
+    package: &Package,
+    directory: &Path,
+    name: &str,
+) -> Result<()> {
     let root_file = package.root_file()?;
     let visibility = if package.is_library() { "pub " } else { "" };
     let candidates = if directory == package.source_directory()? {
@@ -254,11 +291,16 @@ fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &s
     Ok(())
 }
 
-fn rust_path(package: &Package, directory: &Path, name: &str) -> Result<String> {
+pub fn rust_path(package: &Package, directory: &Path, name: &str) -> Result<String> {
     let mut path = String::from("crate");
     let inner = directory
         .strip_prefix(package.source_directory()?)
-        .context("`hoops` in salvo.toml must be inside the crate's source directory")?;
+        .with_context(|| {
+            format!(
+                "{} is not inside the crate's source directory, check salvo.toml",
+                directory.display()
+            )
+        })?;
     for part in inner {
         path.push_str("::");
         path.push_str(&part.to_string_lossy());
@@ -275,7 +317,7 @@ fn registry_path(root: &Path, from: &Path) -> Result<String> {
     Ok(slashes(absolute.strip_prefix(&root).unwrap_or(&absolute)))
 }
 
-fn relative(root: &Path, path: &Path) -> String {
+pub fn relative(root: &Path, path: &Path) -> String {
     slashes(path.strip_prefix(root).unwrap_or(path))
 }
 
