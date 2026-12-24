@@ -1,5 +1,6 @@
 //! Sign-up and login with an email address and a password.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use argon2::Argon2;
@@ -9,6 +10,7 @@ use salvo::http::StatusCode;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::hoops::jwt_auth;
@@ -16,6 +18,14 @@ use crate::queries::users::{self, CreateUserParams};
 use crate::query_error::QueryError;
 
 const TOKEN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Hashing a password keeps one core busy and takes 19 MiB, and anyone can ask for it. So there is one at a time
+/// for each core.
+static HASHING: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)));
+
+/// How long a request waits for its turn.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub fn router(pool: PgPool) -> Router {
     Router::new()
@@ -48,7 +58,12 @@ struct Token {
 }
 
 /// Creates a user and logs them in
-#[endpoint(tags("auth"), request_body = Registration, status_codes(200, 400, 409, 413, 500))]
+#[endpoint(
+    tags("auth"),
+    request_body = Registration,
+    status_codes(200, 400, 409, 413, 500, 503),
+    responses((status_code = 503, description = "Too many people are logging in"))
+)]
 async fn register(req: &mut Request, depot: &Depot) -> Result<Json<Token>, QueryError> {
     let form: Registration = req.parse_json().await?;
     let email = normalize(&form.email);
@@ -69,7 +84,12 @@ async fn register(req: &mut Request, depot: &Depot) -> Result<Json<Token>, Query
 }
 
 /// Exchanges an email address and a password for a token
-#[endpoint(tags("auth"), request_body = Credentials, status_codes(200, 400, 401, 413, 500))]
+#[endpoint(
+    tags("auth"),
+    request_body = Credentials,
+    status_codes(200, 400, 401, 413, 500, 503),
+    responses((status_code = 503, description = "Too many people are logging in"))
+)]
 async fn login(req: &mut Request, depot: &Depot) -> Result<Json<Token>, QueryError> {
     let form: Credentials = req.parse_json().await?;
     let user = users::find_login(pool(depot)?, &normalize(&form.email)).await?;
@@ -134,7 +154,21 @@ async fn verify(password: String, password_hash: Option<String>) -> Result<bool,
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, QueryError> + Send + 'static,
 ) -> Result<T, QueryError> {
-    tokio::task::spawn_blocking(work)
+    let turn = tokio::time::timeout(PATIENCE, HASHING.acquire())
         .await
-        .map_err(|error| QueryError::Internal(error.to_string()))?
+        .map_err(|_| {
+            QueryError::Answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "BUSY",
+                "too many people are logging in, try again".into(),
+            )
+        })?
+        .map_err(|error| QueryError::Internal(error.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the work is done, even when the client is gone by then.
+        let _turn = turn;
+        work()
+    })
+    .await
+    .map_err(|error| QueryError::Internal(error.to_string()))?
 }

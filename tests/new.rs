@@ -45,6 +45,18 @@ fn cargo(root: &TempDir, args: &[&str], url: &str) {
 }
 
 #[test]
+fn a_long_name_fits_into_postgres() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "a".repeat(70);
+    succeed(&root, &["new", &name]);
+    let database = "a".repeat(63);
+    let compose = read(&root, &format!("{name}/compose.yaml"));
+    assert!(compose.contains(&format!("POSTGRES_DB: \"{database}\"\n")));
+    let env = read(&root, &format!("{name}/.env"));
+    assert!(env.contains(&format!("5433/{database}\n")));
+}
+
+#[test]
 fn a_new_project_is_complete() {
     let (root, report) = create();
     let files = snapshot(&root.path().join("my-api"));
@@ -56,7 +68,7 @@ fn a_new_project_is_complete() {
         );
     }
     assert!(read(&root, "my-api/Cargo.toml").starts_with("[package]\nname = \"my-api\"\n"));
-    assert!(read(&root, "my-api/compose.yaml").contains("POSTGRES_DB: my_api\n"));
+    assert!(read(&root, "my-api/compose.yaml").contains("POSTGRES_DB: \"my_api\"\n"));
 
     // The secret is new every time and stays out of Git.
     let secret = |root| {

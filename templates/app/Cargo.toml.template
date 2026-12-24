@@ -12,7 +12,7 @@ salvo = { version = "2.0.0-rc.3", features = ["affix-state", "logging", "oapi", 
 salvo-oapi = { version = "2.0.0-rc.3", features = ["chrono", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["chrono", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v7"] }

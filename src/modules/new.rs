@@ -131,7 +131,9 @@ fn is_reserved_on_windows(name: &str) -> bool {
 
 /// Every file of the project, with its path.
 fn files(name: &str) -> Result<Vec<(String, String)>> {
-    let database = name.replace('-', "_").to_ascii_lowercase();
+    let mut database = name.replace('-', "_").to_ascii_lowercase();
+    // The longest name that Postgres takes.
+    database.truncate(63);
     let mut files = Vec::new();
     for path in Template::iter() {
         let file = Template::get(&path).context("a template file is missing")?;
