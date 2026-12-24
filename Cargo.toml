@@ -1,6 +1,6 @@
 [package]
 name = "salvo-cli"
-version = "0.4.2"
+version = "0.5.0"
 authors = ["Fankai Liu <liufankai137@outlook.com>", "mrxiaozhuox <mrxzx.info@gmail.com>", "Chris Young <chris@veco.id>"]
 edition = "2024"
 rust-version = "1.99"
@@ -20,13 +20,24 @@ anyhow = "1.0.105"
 base64 = "0.23"
 clap = { version = "4.6.10", features = ["derive"] }
 dialoguer = "0.12.1"
+dotenvy = "0.15.7"
+diffy = "0.5.2"
 getrandom = { version = "0.4", features = ["std"] }
 git2 = "0.21.0"
 liquid = "0.26.11"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 rust-embed = { version = "8.14.0" }
 rust-i18n = "4.2.4"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+sqlparser = "0.64"
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls"] }
 strum = { version = "0.28.0", features = ["derive"] }
+syn = { version = "2", features = ["full"] }
 tempfile = "3.27"
+tokio = { version = "1", features = ["rt", "time"] }
+toml_edit = { version = "0.25.22", features = ["serde"] }
 unicode-xid = "0.2.6"
 
 [target.'cfg(windows)'.dependencies]

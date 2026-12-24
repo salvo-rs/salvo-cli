@@ -1,0 +1,41 @@
+summary = "Files in S3 or compatible storage, with signed URLs for uploads and downloads from a browser"
+kind = "library"
+module = "s3"
+next = [
+    "Create it once at startup with `{module}::S3::from_env()?`, and share it with handlers through Salvo's `affix-state` feature: `.hoop(affix_state::inject(s3))`, then `depot.get_typed::<{module}::S3>()`.",
+    "For uploads from a browser, return `upload_url` and let the browser send the file straight to storage. The bucket needs a CORS rule for that.",
+    "To use `?` on its results in handlers that return `{error}`, add `impl From<{module}::S3Error> for {error}`.",
+    "Run `cargo test -p {crate} {name}`. With the S3_* variables set to a test bucket, add `-- --include-ignored`.",
+]
+
+[dependencies]
+aws-sdk-s3 = { version = "1", supports = "^1", features = ["behavior-version-latest"] }
+
+[dev-dependencies]
+tokio = { version = "1", supports = "^1", features = ["macros", "rt"] }
+
+[[env]]
+name = "S3_BUCKET"
+help = "Bucket for uploaded files."
+
+[[env]]
+name = "S3_REGION"
+help = "Region of the bucket, e.g. us-east-1. Use `auto` for Cloudflare R2."
+
+[[env]]
+name = "S3_ACCESS_KEY_ID"
+help = "Access key with read and write access to the bucket."
+
+[[env]]
+name = "S3_SECRET_ACCESS_KEY"
+help = "Secret that belongs to S3_ACCESS_KEY_ID."
+
+[[env]]
+name = "S3_ENDPOINT"
+help = "Storage other than AWS, e.g. http://127.0.0.1:9000 for a local MinIO."
+optional = true
+
+[[env]]
+name = "S3_PATH_STYLE"
+help = "Set to true if the storage has no subdomain per bucket. MinIO needs it."
+optional = true

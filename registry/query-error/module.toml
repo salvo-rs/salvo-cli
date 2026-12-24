@@ -1,0 +1,16 @@
+summary = "What the API from `salvo generate` answers when a request fails. Added by itself when needed"
+kind = "library"
+module = "query_error"
+next = [
+    "Handlers from `salvo generate` return `{module}::QueryError`. To report errors in the shape of the rest of this project, change `render` in it, e.g. to build a `{error}`.",
+]
+
+[dependencies]
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.3, <3", features = ["oapi"] }
+serde = { version = "1", supports = "^1", features = ["derive"] }
+sqlx = { version = "0.9", supports = ">=0.8, <0.10", features = ["postgres"] }
+tracing = { version = "0.1", supports = "^0.1" }
+
+[dev-dependencies]
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.3, <3", features = ["test"] }
+tokio = { version = "1", supports = "^1", features = ["macros", "rt"] }
