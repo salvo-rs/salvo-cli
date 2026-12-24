@@ -1,0 +1,22 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+argon2 = { version = "0.6", features = ["getrandom"] }
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+salvo = { version = "2.0.0-rc.3", features = ["affix-state", "logging", "oapi", "request-id"] }
+salvo-oapi = { version = "2.0.0-rc.3", features = ["chrono", "uuid"] }
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9", features = ["chrono", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+
+[dev-dependencies]
+salvo = { version = "2.0.0-rc.3", features = ["test"] }
+serde_json = "1"

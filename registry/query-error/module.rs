@@ -18,6 +18,9 @@ pub enum QueryError {
     #[allow(dead_code, reason = "not every project has such a query")]
     NotFound,
     Database(sqlx::Error),
+    /// For handlers of your own that turn a request down: the status, a code for programs, and a message.
+    #[allow(dead_code, reason = "the generated handlers do not need it")]
+    Answer(StatusCode, &'static str, String),
     /// For handlers of your own that fail in some other way. Logged, never shown to the client.
     #[allow(dead_code, reason = "the generated handlers do not need it")]
     Internal(String),
@@ -55,6 +58,7 @@ impl QueryError {
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND", "not found".into()),
             Self::Database(error) => database_answer(error),
+            Self::Answer(status, code, message) => (*status, code, message.clone()),
             Self::Internal(_) => internal_error(),
         }
     }
@@ -164,6 +168,15 @@ mod tests {
     }
 
     #[handler]
+    async fn refused() -> Result<(), QueryError> {
+        Err(QueryError::Answer(
+            StatusCode::PAYMENT_REQUIRED,
+            "NO_CREDIT",
+            "buy more".into(),
+        ))
+    }
+
+    #[handler]
     async fn missing() -> Result<(), QueryError> {
         Err(QueryError::NotFound)
     }
@@ -173,6 +186,7 @@ mod tests {
         let router = Router::new()
             .push(Router::with_path("broken").get(broken))
             .push(Router::with_path("failed").get(failed))
+            .push(Router::with_path("refused").get(refused))
             .push(Router::with_path("missing").get(missing));
         let service = Service::new(router);
 
@@ -184,6 +198,15 @@ mod tests {
             let body = res.take_string().await.unwrap();
             assert!(body.contains("INTERNAL_ERROR") && !body.contains("secret detail"));
         }
+
+        let mut res = TestClient::get("http://127.0.0.1/refused")
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::PAYMENT_REQUIRED));
+        assert_eq!(
+            res.take_string().await.unwrap(),
+            r#"{"error":{"code":"NO_CREDIT","message":"buy more"}}"#
+        );
 
         let res = TestClient::get("http://127.0.0.1/missing")
             .send(&service)

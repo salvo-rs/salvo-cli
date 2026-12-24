@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tempfile::TempDir;
 
 /// Shared by all tests that compile a project, because their dependencies are the same.
@@ -36,6 +37,7 @@ pub fn salvo(root: &TempDir, args: &[&str]) -> (i32, Value) {
         .args(args)
         .arg("--json")
         .env_remove("DATABASE_URL")
+        .env("SALVO_SKIP_UPDATE_CHECK", "1")
         .current_dir(root.path())
         .output()
         .unwrap();
@@ -72,4 +74,49 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, String> {
         }
     }
     files
+}
+
+/// A database that is dropped at the end of the test.
+pub struct Database {
+    server: String,
+    name: String,
+}
+
+impl Database {
+    pub fn new(name: &str, schema: &str) -> Self {
+        let server = std::env::var("SALVO_CLI_TEST_POSTGRES_URL").unwrap();
+        let name = format!("salvo_cli_{name}_{}", std::process::id());
+        execute(&server, &format!("create database {name}"));
+        let database = Self { server, name };
+        execute(&database.url(), schema);
+        database
+    }
+
+    pub fn url(&self) -> String {
+        let (server, _) = self.server.rsplit_once('/').unwrap();
+        format!("{server}/{}", self.name)
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        execute(
+            &self.server,
+            &format!("drop database {} with (force)", self.name),
+        );
+    }
+}
+
+pub fn execute(url: &str, sql: &str) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut connection = PgConnection::connect(url).await.unwrap();
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        });
 }

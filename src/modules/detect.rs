@@ -1,13 +1,12 @@
 //! Reads what a project looks like, through `cargo metadata` and its source files.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use semver::VersionReq;
 use serde::Deserialize;
 
-use super::Failure;
+use super::{Failure, cargo};
 
 #[derive(Debug, Deserialize)]
 pub struct Workspace {
@@ -47,8 +46,7 @@ struct Target {
 
 impl Workspace {
     pub fn load(directory: &Path) -> Result<Self> {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = Command::new(cargo)
+        let output = cargo()
             .args(["metadata", "--no-deps", "--format-version", "1"])
             .current_dir(directory)
             .output()

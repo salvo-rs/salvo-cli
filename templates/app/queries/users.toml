@@ -1,0 +1,33 @@
+# `salvo generate` turns this file into src/queries/users.rs. `salvo generate --help` explains the keys.
+
+# Without a route there is only a function, here for src/auth.rs.
+[create_user]
+returns = "one"
+row = "User"
+sql = '''
+insert into users (id, email, password_hash, name) values (:id, :email, :password_hash, :name)
+returning id, email, name, created_at
+'''
+
+[find_login]
+returns = "one"
+sql = "select id, password_hash from users where email = :email"
+
+[get_me]
+summary = "The user who is logged in"
+route = "GET /me"
+returns = "one"
+row = "User"
+params.id = "login"
+sql = "select id, email, name, created_at from users where id = :id"
+
+[update_me]
+summary = "Changes the user who is logged in"
+route = "PATCH /me"
+returns = "one"
+row = "User"
+params.id = "login"
+sql = '''
+update users set name = coalesce(:name?, name) where id = :id
+returning id, email, name, created_at
+'''

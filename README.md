@@ -1,5 +1,5 @@
 <div align="center">
-    <img alt="Savlo" width="132" src="https://salvo.rs/images/logo-text.svg" />
+    <img alt="Salvo" width="132" src="https://salvo.rs/images/logo-text.svg" />
 </div>
 <div align="center">
     <a href="https://github.com/salvo-rs/salvo-cli/actions">
@@ -14,140 +14,96 @@
     <img alt="License" src="https://img.shields.io/crates/l/salvo-cli.svg" />
 </div>
 
-## Introduction
+# Salvo CLI
 
-Salvo CLI, a tool for the [Salvo](https://github.com/salvo-rs/salvo) web framework, creates clean, easy-to-read code, saving you time for the more enjoyable aspects of life.
+The command line tool for the [Salvo](https://github.com/salvo-rs/salvo) web framework. Use it while you develop, not
+only on the first day:
 
-If you've got a knack for making  CLI even better, or if you've noticed a few quirks that could use some attention, don't be shy! Drop us an issue, we welcome your insights. 
-## Installation
+- **`salvo new`** creates an API that runs: Salvo 2.0, [sqlx](https://github.com/launchbadge/sqlx), Postgres, logins,
+  migrations, API docs and tests.
+- **`salvo generate`** turns SQL into structs, query functions, handlers, routes and API docs, again and again as the SQL
+  changes.
+- **`salvo add`** puts features such as rate limits or file storage into your project, as source code that you own.
 
-```bash
-cargo install salvo-cli
-```
+No command asks questions, so scripts and AI agents can use all of them.
 
-## Usage
-
-To create a new Salvo project, use the new command followed by the name of your project:
-
-```bash
-//use the local language
-salvo new project_name
-
-// Use English
-salvo new project_name --lang=en
-
-// 使用简体中文
-salvo new project_name --lang=zh
-
-// 使用繁體中文
-salvo new project_name --lang=zh_TW
-
-// Utilisez le français
-salvo new project_name --lang=fr
-
-// 日本語を使用する
-salvo new project_name --lang=ja
-
-// Usa el español
-salvo new project_name --lang=es
-
-// Verwenden Sie Deutsch
-salvo new project_name --lang=de
-
-// Используйте русский
-salvo new project_name --lang=ru
-
-// Usa l `italiano
-salvo new project_name --lang=it
-
-// Use o português
-salvo new project_name --lang=pt
-
-// 한국어를 사용하십시오
-salvo new project_name --lang=ko
-
-// Bruk norsk
-salvo new project_name --lang=no
-
-// Notaðu íslensku
-salvo new project_name --lang=is
-
-// Використовуйте українську
-salvo new project_name --lang=uk
-
-// ใช้ภาษาไทย
-salvo new project_name --lang=th
-
-// Χρησιμοποιήστε την ελληνική
-salvo new project_name --lang=el
-
-// Brug dansk
-salvo new project_name --lang=da
-```
-
-## Add modules to an existing project
-
-`salvo add` copies a module's source into your project and wires it up. The code is yours to edit from then on.
-Modules target Salvo 2.0.
+## Install
 
 ```bash
-salvo init                       # once: detects your crate, hoops directory and error type, writes salvo.toml
-salvo list                       # which modules there are
-salvo add jwt-auth --dry-run     # shows every file that would change
-salvo add jwt-auth               # adds the source, crates, environment variables and `mod` lines
-salvo diff                       # what you changed, and what is new in the registry since you added it
-salvo update                     # merges what is new into your copy, keeping your changes
+cargo install salvo-cli    # the same command updates it
 ```
 
-| Module | What it does |
-| :-- | :-- |
-| `jwt-auth` | Signed bearer tokens: `issue`, a hoop that reads the caller, and a hoop that requires a login |
-| `rate-limit` | Requests per client and minute, with `Retry-After`. Sees the real client behind a trusted proxy |
-| `query-error` | What the API from `salvo generate` answers when a request fails. Added by itself when needed |
-| `s3` | Files in S3 or compatible storage: put, get, delete, and signed URLs for uploads and downloads from a browser |
+`salvo new` and `salvo update` say when there is a newer version, because it brings the template and the modules. They
+ask the source that Cargo installs from: with a mirror such as rsproxy.cn in `~/.cargo/config.toml`, you hear of a
+version once the mirror has it. Both work without a network, and `SALVO_SKIP_UPDATE_CHECK=1` turns the question off.
 
-There is no module for request ids and access logs, because Salvo has both: enable the `request-id` and `logging`
-features and add `.hoop(RequestId::new()).hoop(Logger::new())`.
+## Start a project
 
-`salvo add` ends with the steps only you can do, such as choosing which routes need a login. It never overwrites a
-file it did not create: if the name is taken, pick another with `--as`. When something does not fit, such as an
-unsupported Salvo version, it reports why and changes nothing.
+```bash
+salvo new my-api
+cd my-api
+docker compose up -d --wait    # starts Postgres. For another server, change DATABASE_URL in .env
+cargo run                      # applies the migrations and serves http://127.0.0.1:8008/docs
+```
 
-When you and the registry changed the same lines, `salvo update` leaves conflict markers in the file, as `git merge`
-does.
+There is one template. Users can sign up and log in, passwords are hashed with Argon2, ids are UUIDv7, and requests are
+logged with an id. `cargo test` gives every test a database of its own. `AGENTS.md` tells people and AI agents how to
+work on the project.
 
-Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` and
-`salvo update` can tell your changes from new ones.
+```text
+migrations/       tables, applied when the server starts or with `cargo run -- migrate`
+queries/          your SQL and its routes
+src/queries/      what `salvo generate` makes of it
+src/auth.rs       sign-up and login
+src/main.rs       startup, the router, API docs
+```
+
+To use the other commands in a project that exists already, run `salvo init` in it once. It needs Salvo 2.0, detects
+the crate, the hoops directory and the error type, and writes `salvo.toml`.
 
 ## Generate an API from SQL
 
-`salvo generate` turns SQL into the structs that go in and out, a function per query, handlers, a router and API docs.
-It works like sqlc, for [sqlx](https://github.com/launchbadge/sqlx) and Postgres. Write the queries in `queries/users.toml`:
+It works like sqlc, for sqlx and Postgres. First the table, for example in `migrations/0002_posts.sql`. Apply it with
+`cargo run -- migrate`, or however your project does that:
+
+```sql
+create table posts (
+    id uuid primary key,
+    user_id uuid not null references users,
+    title text not null,
+    body text
+);
+```
+
+Then the queries, in `queries/posts.toml`:
 
 ```toml
-[list_users]
-summary = "Finds users by name, newest first"
-route = "GET /users"
+[list_posts]
+summary = "Finds posts by title, newest first"
+route = "GET /posts"
 returns = "many"
-row = "User"
+row = "Post"
 sql = '''
-select id, name, bio from users
-where :keyword?::text is null or name ilike '%' || :keyword || '%'
+select id, title, body from posts
+where :keyword?::text is null or title ilike '%' || :keyword || '%'
 order by id desc limit least(coalesce(:limit?, 20), 100)
 '''
 
-[create_user]
-route = "POST /users"
+[create_post]
+route = "POST /posts"
 returns = "one"
-row = "User"
+row = "Post"
 params.id = "uuidv7"
-sql = "insert into users (id, name, bio) values (:id, :name, :bio?) returning id, name, bio"
-
-[my_orders]
-route = "GET /orders"
-returns = "many"
 params.user_id = "login"
-sql = "select id, amount from orders where user_id = :user_id"
+sql = '''
+insert into posts (id, user_id, title, body) values (:id, :user_id, :title, :body?)
+returning id, title, body
+'''
+
+[delete_post]
+route = "DELETE /posts/{id}"
+params.user_id = "login"
+sql = "delete from posts where id = :id and user_id = :user_id"
 ```
 
 ```bash
@@ -156,8 +112,9 @@ salvo generate --check    # for CI: fails if someone forgot to run it
 salvo generate --help     # every key, with examples
 ```
 
-Then mount `queries::router(pool)`, or call `queries::users::create_user(&pool, &params)` yourself, also inside a
-transaction. A query without a `route` only gets the function.
+That is all in a project from `salvo new`: the endpoints are under `/api` and in the API docs. In other projects, mount
+`queries::router(pool)`. You can also call `queries::posts::create_post(&pool, &params)` yourself, inside a transaction
+too. A query without a `route` only gets the function.
 
 - `:name` is a parameter and `:name?` one that may be left out. Values come from the path, then from the query string
   or the JSON body, where `null` and left out are the same.
@@ -169,7 +126,7 @@ transaction. A query without a `route` only gets the function.
   executed. A column on the far side of an outer join becomes an `Option`, and so does an expression unless it is
   known to have a value. End an alias with `!` or `?` to overrule that, as in `sum(price) as "total!"`.
 - A generated route is as open as its SQL. Filter by `:user_id` where a row belongs to a user, or add a hoop that
-  requires a login to the router of that file: `queries::orders::router(pool).hoop(require_auth)`.
+  requires a login to the router of that file: `queries::posts::router(pool).hoop(require_auth)`.
 - Commit the generated code, but change the query file instead of the code. What is yours to edit is
   `src/query_error.rs`, which decides what a failed request answers.
 
@@ -178,88 +135,86 @@ Building the project needs no database.
 ### API docs
 
 The generated endpoints describe themselves for OpenAPI: parameters, bodies, enums, which values can be null, who needs
-a login, and what errors look like. Serve the document and a page to try it out next to your router:
+a login, and what errors look like. A project from `salvo new` serves them at `/docs`. In other projects, `salvo generate`
+prints the lines to add. Your own handlers appear there too if they use `#[endpoint]` instead of `#[handler]`.
 
-```rust
-use salvo::oapi::SecurityScheme;
-use salvo::oapi::security::{Http, HttpAuthScheme};
-use salvo::prelude::*;
+The document is public like any other route, so remove it or put it behind a hoop if outsiders should not see it.
 
-let router = Router::new()
-    .hoop(hoops::jwt_auth::jwt_auth)
-    .push(queries::router(pool));
-let doc = OpenApi::new("My API", "1.0.0")
-    .add_security_scheme("bearer", SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)))
-    .merge_router(&router);
-let router = router
-    .push(doc.into_router("/openapi.json"))
-    .push(SwaggerUi::new("/openapi.json").into_router("/docs"));
+## Add modules
+
+`salvo add` copies a module's source into your project and wires it up. The code is yours to edit from then on.
+
+```bash
+salvo list                        # which modules there are
+salvo add rate-limit --dry-run    # shows every file that would change
+salvo add rate-limit              # adds the source, crates, environment variables and `mod` lines
+salvo diff                        # what you changed, and what is new in the registry since you added it
+salvo update                      # merges what is new into your copy, keeping your changes
 ```
 
-Your own handlers appear there too if they use `#[endpoint]` instead of `#[handler]`. The document is public like any
-other route, so leave it out or put it behind a hoop if outsiders should not see it.
+| Module | What it does |
+| :-- | :-- |
+| `jwt-auth` | Signed bearer tokens: `issue`, a hoop that reads the caller, and a hoop that requires a login |
+| `rate-limit` | Requests per client and minute, with `Retry-After`. Sees the real client behind a trusted proxy |
+| `query-error` | What the API from `salvo generate` answers when a request fails. Added by itself when needed |
+| `s3` | Files in S3 or compatible storage: put, get, delete, and signed URLs for uploads and downloads from a browser |
 
-### For scripts and AI agents
+A project from `salvo new` has `jwt-auth` and `query-error` already. There is no module for request ids and access logs,
+because Salvo has both: enable the `request-id` and `logging` features and add
+`.hoop(RequestId::new()).hoop(Logger::new())`.
 
-An agent needs to know one thing, for example from your `AGENTS.md`: "This project uses the salvo CLI, start with
-`salvo --help`." From there each command explains itself: `salvo list` says what can be added, `salvo <command> --help`
-has examples and what to do when it fails, and results end with the steps that are left.
+`salvo add` ends with the steps only you can do, such as choosing which routes need a limit. It never overwrites a
+file it did not create: if the name is taken, pick another with `--as`. When something does not fit, such as an
+unsupported Salvo version, it reports why and changes nothing.
 
-Only `salvo new` prompts. Every other command takes `--json` and then prints a single JSON document to stdout, also when
-it fails: `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
-(explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way, `5` updated, with conflicts to
-resolve.
+When you and the registry changed the same lines, `salvo update` leaves conflict markers in the file, as `git merge`
+does.
+
+Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` and
+`salvo update` can tell your changes from new ones.
 
 ### Your own registry
 
 `salvo add <name> --from <dir>` takes modules from a directory, such as a checkout of a private repository. Each
 module is `<name>/module.toml` and `<name>/module.rs`. See [`registry/jwt-auth`](registry/jwt-auth) for an example.
 
-### JWT signing keys
+## For scripts and AI agents
 
-`salvo new` generates an independent signing key in the project's Git-ignored
-`.jwt.toml`. After cloning or when deploying, supply a persistent random key
-using `APP_JWT__SECRET` or the `jwt.secret` field in a private configuration
-selected with `APP_CONFIG`. Use the same key across replicas of one application.
+An agent needs to know one thing: "This project uses the salvo CLI, start with `salvo --help`." The `AGENTS.md` from
+`salvo new` says so, in other projects add it yourself. From there each command explains itself: `salvo list` says what
+can be added, `salvo <command> --help` has examples and what to do when it fails, and results end with the steps that
+are left.
 
-For an application generated by an older CLI, replace the template signing key
-in its own `[jwt]` configuration with a private random value containing at least
-32 bytes of entropy. Users will need to sign in again after rotation.
+With `--json`, every command prints a single JSON document to stdout, also when it fails:
+`{"error": {"code": "FILE_EXISTS", "message": "..."}}`. When there is a newer salvo-cli to install, the document of `new`
+and `update` has it in `newer_cli`.
 
-## Update
+| Exit code | Meaning |
+| :-: | :-- |
+| 0 | Done |
+| 1 | Failed |
+| 2 | Wrong arguments, explained on stderr and not as JSON |
+| 3 | Run `salvo init` first |
+| 4 | A file is in the way |
+| 5 | Updated, with conflicts to resolve |
 
-```bashs
-cargo install --force salvo-cli
-```
+## Projects from older versions
 
-### Feature Development Plan
+Up to 0.5, `salvo new` had templates for Salvo 1.3 with SeaORM, Diesel, Rbatis, MongoDB, MySQL and SQLite. They are gone,
+and projects made from them keep working. To create one, install `salvo-cli --version 0.5.0`.
 
-| Status |                                        Plan                                        |
-| :----: | :--------------------------------------------------------------------------------: |
-|   ✅   |                                  web api template                                  |
-|   ✅   |                                 web site template                                  |
-|   ✅   | Template with SQLx, SeaORM, Diesel, Rbatis (support for SQLite, PostgreSQL, MySQL) |
-|   ✅   |                                jwt,cors... middleware                              |
-|   ✅   |                                Support for MongoDB                                 |
-|   ⏳   |                                command:salvo run                                   |
-|   ⏳   |                                  Support for docker                                |
-|   ⏳   | More integrations with good crates (validation, permissions or others?)            |
-|   ⏳   | Split into multiple crates for clearer code organization                           |
-
-## License
-
-This project is licensed under the Apache-2.0 License.
+Versions before 0.4.2 put the same signing key into every project. If yours is that old, replace `secret` under `[jwt]`
+in its configuration with at least 32 random bytes of your own. Users have to log in again after that.
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Issues and pull requests are welcome. `cargo test` runs without a database. The tests that need Postgres 18 are ignored
+by default:
 
-### Creating projects offline
+```bash
+SALVO_CLI_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres cargo test -- --include-ignored
+```
 
-`salvo new` renders the embedded templates without querying a version registry.
-Use your package manager to update the CLI. Building the generated application
-may still require downloading its dependencies.
+## License
 
-Generation uses a temporary directory beside the destination. An existing
-project is never replaced, and a failed render can be retried with the same
-name. Git initialization is best effort.
+Apache-2.0

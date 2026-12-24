@@ -1,0 +1,13 @@
+# {{name}}
+
+An API with [Salvo](https://salvo.rs), [sqlx](https://github.com/launchbadge/sqlx) and Postgres.
+
+```bash
+docker compose up -d --wait    # starts Postgres. For another server, change DATABASE_URL in .env
+cargo run                      # applies the migrations. API docs: http://127.0.0.1:8008/docs
+cargo test                     # every test gets a database of its own
+```
+
+After cloning, copy `.env.example` to `.env` and set `JWT_SECRET`.
+
+Most endpoints come from the SQL in `queries/`, through `salvo generate`. [AGENTS.md](AGENTS.md) says how to add one.

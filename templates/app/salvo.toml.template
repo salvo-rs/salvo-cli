@@ -1,0 +1,10 @@
+# Settings for the `salvo` CLI. Commit this file and `.salvo/`.
+crate = "{{name}}"
+hoops = "src/hoops"
+database = "postgres"
+
+[modules.jwt-auth]
+path = "src/hoops/jwt_auth.rs"
+
+[modules.query-error]
+path = "src/query_error.rs"
