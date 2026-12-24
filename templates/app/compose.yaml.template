@@ -1,0 +1,19 @@
+# Postgres for development: docker compose up -d --wait
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: "{{database}}"
+      POSTGRES_PASSWORD: postgres
+    ports:
+      # Not 5432, where another Postgres may be running already.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: pg_isready -U postgres -d {{database}}
+      interval: 2s
+      retries: 30
+
+volumes:
+  postgres:

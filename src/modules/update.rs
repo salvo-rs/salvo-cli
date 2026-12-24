@@ -17,7 +17,10 @@ Examples:
 
 Keeps your changes. Where you and the registry changed the same lines, the file gets conflict markers as from
 `git merge` and the exit code is 5. Edit those places, then run the project's tests. UNRESOLVED_CONFLICT means
-that markers from last time are still there.";
+that markers from last time are still there.
+
+The built-in registry is part of salvo-cli, so new module versions come with a new salvo-cli. This command says when there
+is one to install.";
 
 #[derive(clap::Args, Debug)]
 #[command(after_long_help = HELP)]

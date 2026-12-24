@@ -63,7 +63,12 @@ pub fn require(
         .filter(|feature| {
             !available.iter().any(|found| {
                 let has = |feature: &str| found.features.iter().any(|item| item == feature);
-                has(feature) || (name == "tokio" && has("full"))
+                // Some features bring others along.
+                let implied = match *feature {
+                    "rt" => has("full") || has("rt-multi-thread"),
+                    _ => has("full"),
+                };
+                has(feature) || (name == "tokio" && implied)
             })
         })
         .collect();

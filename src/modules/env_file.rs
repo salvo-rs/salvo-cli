@@ -84,7 +84,8 @@ fn is_private(root: &Path) -> bool {
     !tracked && repository.is_path_ignored(&file).unwrap_or(false)
 }
 
-fn random_hex() -> Result<String> {
+/// 256 bits.
+pub fn random_hex() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().fold(String::new(), |mut hex, byte| {

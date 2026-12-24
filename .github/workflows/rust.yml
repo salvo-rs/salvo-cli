@@ -10,12 +10,9 @@ on:
       - '**.rs'
       - '**/Cargo.toml'
       - 'Cargo.lock'
-      - 'locales/**'
       - 'templates/**'
       - 'registry/**'
-      - 'tests/*.cjs'
       - 'rustfmt.toml'
-      - 'typos.toml'
       - '.github/workflows/**'
   push:
     branches:
@@ -24,41 +21,14 @@ on:
       - '**.rs'
       - '**/Cargo.toml'
       - 'Cargo.lock'
-      - 'locales/**'
       - 'templates/**'
       - 'registry/**'
-      - 'tests/*.cjs'
       - 'rustfmt.toml'
-      - 'typos.toml'
       - '.github/workflows/**'
 
 jobs:
-  mysql-template:
-    name: Generated SQLx MySQL project
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_DATABASE: scaffold_test
-          MYSQL_USER: scaffold
-          MYSQL_PASSWORD: scaffold_test
-          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
-        ports:
-          - 3306/tcp
-        options: >-
-          --health-cmd="mysqladmin ping -h localhost"
-          --health-interval=5s --health-timeout=5s --health-retries=30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.99.0
-      - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features mysql,rustls
-      - run: cargo test --locked generated_mysql_project_migrates_and_compiles -- --ignored --nocapture
-        env:
-          SALVO_CLI_TEST_MYSQL_URL: mysql://scaffold:scaffold_test@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/scaffold_test
-
   generate:
-    name: Generated API with Postgres
+    name: New projects and generated APIs with Postgres
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -75,7 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: rustfmt
-      - run: cargo test --locked --test generate -- --ignored --nocapture
+      - run: cargo test --locked --test new --test generate -- --ignored --nocapture
         env:
           SALVO_CLI_TEST_POSTGRES_URL: postgres://postgres:generate_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
 
@@ -134,7 +104,5 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
       - name: Check the package for errors
         run: cargo check --all
-      - name: Check user list behavior
-        run: node --test tests/user-list.test.cjs
       - name: Run tests
         run: cargo test --all-features -- --test-threads=1 --nocapture

@@ -3,7 +3,6 @@
 mod common;
 
 use common::*;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tempfile::TempDir;
 
 const MANIFEST: &str = r#"[package]
@@ -352,51 +351,6 @@ fn cargo(root: &TempDir, args: &[&str], url: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-/// A database that is dropped at the end of the test.
-struct Database {
-    server: String,
-    name: String,
-}
-
-impl Database {
-    fn new(name: &str, schema: &str) -> Self {
-        let server = std::env::var("SALVO_CLI_TEST_POSTGRES_URL").unwrap();
-        let name = format!("salvo_cli_{name}_{}", std::process::id());
-        execute(&server, &format!("create database {name}"));
-        let database = Self { server, name };
-        execute(&database.url(), schema);
-        database
-    }
-
-    fn url(&self) -> String {
-        let (server, _) = self.server.rsplit_once('/').unwrap();
-        format!("{server}/{}", self.name)
-    }
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        execute(
-            &self.server,
-            &format!("drop database {} with (force)", self.name),
-        );
-    }
-}
-
-fn execute(url: &str, sql: &str) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut connection = PgConnection::connect(url).await.unwrap();
-            sqlx::raw_sql(AssertSqlSafe(sql))
-                .execute(&mut connection)
-                .await
-                .unwrap();
-        });
 }
 
 #[test]
