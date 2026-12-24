@@ -6,6 +6,7 @@ use std::fmt::Write;
 use super::nullable::{Hint, hints};
 use super::postgres::Description;
 use super::query_file::{Query, QueryFile, Returns, Route, Source};
+use super::sql::Placeholder;
 use super::types::{Enums, RustType, pascal_case};
 
 /// Files that start with this belong to `salvo generate`.
@@ -26,6 +27,21 @@ struct Field {
     column: Option<String>,
     ty: RustType,
     optional: bool,
+    /// Null and left out are two different things.
+    clearable: bool,
+    /// A private column, which is there for Rust code and not for clients.
+    hidden: bool,
+}
+
+impl Field {
+    fn owned(&self) -> String {
+        let ty = self.ty.owned(self.optional);
+        if self.clearable {
+            format!("Option<{ty}>")
+        } else {
+            ty
+        }
+    }
 }
 
 /// Names in the generated code that come from Rust, other crates or this file.
@@ -59,7 +75,8 @@ const TAKEN: [&str; 26] = [
 ];
 
 /// More of them in `mod.rs`, where the enums are.
-const TAKEN_IN_ROOT: [&str; 6] = [
+const TAKEN_IN_ROOT: [&str; 7] = [
+    "Deserializer",
     "StatusCode",
     "Components",
     "Operation",
@@ -71,15 +88,11 @@ const TAKEN_IN_ROOT: [&str; 6] = [
 pub struct Settings {
     /// E.g. `crate::query_error`. `None` when no query has a route.
     pub error_module: Option<String>,
-    pub login: Option<Login>,
-    pub schemas: Schemas,
-}
-
-pub struct Login {
-    /// E.g. `crate::hoops::jwt_auth::user_id`.
-    pub function: String,
+    /// E.g. `crate::hoops::jwt_auth::user_id`. `None` when no query uses `"login"`.
+    pub login: Option<String>,
     /// Logins come as `Authorization: Bearer …`.
     pub bearer: bool,
+    pub schemas: Schemas,
 }
 
 impl<'a> Typed<'a> {
@@ -89,7 +102,13 @@ impl<'a> Typed<'a> {
         enums: &mut Enums,
     ) -> Result<Self, String> {
         let mut params = Vec::new();
-        for (param, info) in query.sql.params.iter().zip(&description.params) {
+        for (index, param) in query.sql.params.iter().enumerate() {
+            let mut placeholders = query.sql.placeholders.iter().zip(&description.params);
+            let value = Placeholder::Value(index);
+            let Some((_, info)) = placeholders.find(|(placeholder, _)| **placeholder == value)
+            else {
+                return Err(format!("the database does not know `:{}`", param.name));
+            };
             let name = &param.name;
             let unsupported = || {
                 format!(
@@ -107,6 +126,8 @@ impl<'a> Typed<'a> {
                 column: None,
                 ty: RustType::new(info, enums).ok_or_else(unsupported)?,
                 optional: param.optional,
+                clearable: param.clearable,
+                hidden: false,
             });
         }
         let hints = hints(&query.sql.text, description.columns.len());
@@ -137,6 +158,8 @@ impl<'a> Typed<'a> {
                 name,
                 ty,
                 optional,
+                clearable: false,
+                hidden: false,
             });
         }
         let typed = Self {
@@ -178,11 +201,25 @@ impl<'a> Typed<'a> {
         Ok(())
     }
 
-    pub fn uses_login(&self) -> bool {
-        self.query
-            .sources
-            .values()
-            .any(|source| *source == Source::Login)
+    /// Leaves these columns out of the JSON.
+    pub fn hide(mut self, private: &[bool]) -> Self {
+        for (column, private) in self.columns.iter_mut().zip(private) {
+            column.hidden = *private;
+        }
+        self
+    }
+
+    pub fn uses(&self, source: &Source) -> bool {
+        self.query.sources.values().any(|used| used == source)
+    }
+
+    pub fn needs_login(&self) -> bool {
+        self.query.sources.values().any(Source::is_caller)
+    }
+
+    /// Whether the query function takes a struct instead of a single value.
+    fn takes_struct(&self) -> bool {
+        self.params.len() > 1 || self.params.iter().any(|field| field.clearable)
     }
 
     /// Every type in the code for this query.
@@ -221,7 +258,7 @@ impl<'a> Typed<'a> {
     /// Whether the client sends exactly what the query needs, so that one struct is enough.
     fn client_sends_all(&self) -> bool {
         self.query.route.is_some()
-            && self.params.len() > 1
+            && self.takes_struct()
             && self.client_fields().len() == self.params.len()
     }
 
@@ -391,7 +428,7 @@ pub fn query_file(
             Some(route) if route.has_body() => Purpose::Body,
             _ => Purpose::QueryString,
         };
-        if typed.params.len() > 1 {
+        if typed.takes_struct() {
             let purpose = if typed.client_sends_all() {
                 client
             } else {
@@ -534,15 +571,16 @@ fn write_struct(
         if let Some(column) = field.column.as_ref().filter(|_| purpose == Purpose::Row) {
             let _ = writeln!(code, "    #[sqlx(rename = {column:?})]");
         }
+        if field.hidden && purpose == Purpose::Row {
+            code.push_str("    #[serde(skip_serializing)]\n");
+        }
+        if field.clearable && purpose == Purpose::Body {
+            code.push_str("    #[serde(default, deserialize_with = \"super::sent\")]\n");
+        }
         if let (Some(attribute), Some(ty)) = (attribute, field.ty.documented(field.optional)) {
             let _ = writeln!(code, "    #[salvo({attribute}(value_type = {ty}))]");
         }
-        let _ = writeln!(
-            code,
-            "    pub {}: {},",
-            field.name,
-            field.ty.owned(field.optional)
-        );
+        let _ = writeln!(code, "    pub {}: {},", field.name, field.owned());
     }
     code.push_str("}\n");
 }
@@ -561,7 +599,7 @@ fn write_summary(code: &mut String, query: &Query) {
 fn write_function(code: &mut String, typed: &Typed) {
     let argument = match typed.params.as_slice() {
         [] => String::new(),
-        [field] => format!(
+        [field] if !typed.takes_struct() => format!(
             ", {}: {}",
             argument_name(field),
             field.ty.borrowed(field.optional)
@@ -601,11 +639,19 @@ fn write_function(code: &mut String, typed: &Typed) {
         "sqlx::{call}({})",
         string_literal(&typed.query.sql.text)
     );
-    for field in &typed.params {
-        let value = match typed.params.len() {
-            1 => argument_name(field).to_owned(),
-            _ if field.ty.is_copy() => format!("params.{}", field.name),
-            _ => format!("&params.{}", field.name),
+    for placeholder in &typed.query.sql.placeholders {
+        let (Placeholder::Value(index) | Placeholder::Sent(index)) = placeholder;
+        let field = &typed.params[*index];
+        let name = &field.name;
+        let value = match placeholder {
+            Placeholder::Sent(_) => format!("params.{name}.is_some()"),
+            _ if !typed.takes_struct() => argument_name(field).to_owned(),
+            _ if field.clearable && field.ty.is_copy() => format!("params.{name}.flatten()"),
+            _ if field.clearable => {
+                format!("params.{name}.as_ref().and_then(Option::as_ref)")
+            }
+            _ if field.ty.is_copy() => format!("params.{name}"),
+            _ => format!("&params.{name}"),
         };
         let _ = write!(code, "\n        .bind({value})");
     }
@@ -673,15 +719,17 @@ fn write_handler(
 
     // First, so that a caller without a login learns nothing about the request format.
     for (param, field) in typed.query.sql.params.iter().zip(&typed.params) {
-        if typed.query.sources.get(&param.name) == Some(&Source::Login) {
-            let _ = writeln!(
-                code,
-                "    let login_{}: {} = {}(depot).ok_or(QueryError::Unauthorized)?;",
-                param.name,
-                field.ty.owned(false),
-                settings.login.as_ref().map_or("", |login| &login.function)
-            );
-        }
+        let function = match typed.query.sources.get(&param.name) {
+            Some(Source::Login) => settings.login.as_deref().unwrap_or_default(),
+            Some(Source::Function(function)) => function,
+            _ => continue,
+        };
+        let _ = writeln!(
+            code,
+            "    let login_{}: {} = {function}(depot).ok_or(QueryError::Unauthorized)?;",
+            param.name,
+            field.owned(),
+        );
     }
     let input = match route.has_body() {
         _ if typed.client_sends_all() => "params",
@@ -702,15 +750,15 @@ fn write_handler(
     }
 
     let value = |name: &str, field: &Field| match typed.query.sources.get(name) {
-        Some(Source::Login) => format!("login_{name}"),
+        Some(Source::Login | Source::Function(_)) => format!("login_{name}"),
         Some(Source::Uuidv7) => "Uuid::now_v7()".to_owned(),
-        None if typed.query.is_in_path(name) => format!("req.try_param({name:?})?"),
-        None => format!("{input}.{}", field.name),
+        _ if typed.query.is_in_path(name) => format!("req.try_param({name:?})?"),
+        _ => format!("{input}.{}", field.name),
     };
     let params = typed.query.sql.params.iter().zip(&typed.params);
     let argument = match typed.params.as_slice() {
         [] => String::new(),
-        [field] => {
+        [field] if !typed.takes_struct() => {
             let name = &typed.query.sql.params[0].name;
             let owned = value(name, field);
             // Only here the target type is a reference, which says too little about what to parse.
@@ -726,7 +774,7 @@ fn write_handler(
         }
         _ => ", &params".to_owned(),
     };
-    if typed.params.len() > 1 && !typed.client_sends_all() {
+    if typed.takes_struct() && !typed.client_sends_all() {
         let _ = writeln!(code, "    let params = {}Params {{", typed.type_name());
         for (param, field) in params {
             let _ = writeln!(
@@ -798,8 +846,8 @@ fn documentation(file: &QueryFile, typed: &Typed, route: &Route, settings: &Sett
         parts.push(format!("request_body = {}", typed.client_struct(route)));
     }
 
-    let login = typed.uses_login();
-    if login && settings.login.as_ref().is_some_and(|login| login.bearer) {
+    let login = typed.needs_login();
+    if login && settings.bearer {
         parts.push("security([\"bearer\" = []])".into());
     }
     let one =
@@ -883,6 +931,15 @@ impl EndpointOutRegister for NoContent {
 }
 "#;
 
+const SENT: &str = r"
+/// Tells a value that is null from one that was left out.
+fn sent<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+";
+
 /// `mod.rs`: the enums and one router for everything.
 pub fn root(
     files: &[(&QueryFile, &[Typed])],
@@ -895,6 +952,10 @@ pub fn root(
     let answers_nothing = files.iter().any(|(_, queries)| {
         let mut queries = queries.iter().map(|typed| typed.query);
         queries.any(|query| query.route.is_some() && query.returns.is_none())
+    });
+    let is_clearing = files.iter().any(|(_, queries)| {
+        let mut queries = queries.iter().filter(|typed| typed.query.route.is_some());
+        queries.any(|typed| typed.params.iter().any(|field| field.clearable))
     });
     let mut code = format!("{MARKER} from {directory}/*.toml. Edit those files, not this one.\n\n");
     code.push_str(
@@ -910,8 +971,11 @@ pub fn root(
     if has_routes {
         code.push_str("use salvo::prelude::*;\n");
     }
-    if !enums.is_empty() {
-        code.push_str("use serde::{Deserialize, Serialize};\n");
+    match (enums.is_empty(), is_clearing) {
+        (true, false) => {}
+        (true, true) => code.push_str("use serde::{Deserialize, Deserializer};\n"),
+        (false, false) => code.push_str("use serde::{Deserialize, Serialize};\n"),
+        (false, true) => code.push_str("use serde::{Deserialize, Deserializer, Serialize};\n"),
     }
     if has_routes {
         code.push_str("use sqlx::PgPool;\n");
@@ -978,6 +1042,9 @@ pub fn root(
     }
     if answers_nothing {
         code.push_str(NO_CONTENT);
+    }
+    if is_clearing {
+        code.push_str(SENT);
     }
     if problems.is_empty() {
         Ok(code)

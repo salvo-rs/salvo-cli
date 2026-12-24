@@ -27,6 +27,8 @@ pub struct Query {
     pub row: Option<String>,
     /// Parameters that do not come from the client.
     pub sources: BTreeMap<String, Source>,
+    /// Private columns that clients of this route may see.
+    pub allow_private: Vec<String>,
     pub sql: Sql,
 }
 
@@ -37,13 +39,37 @@ pub enum Returns {
     Many,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Source {
     /// The id of the user who is logged in.
     Login,
+    /// Something else about the caller, from a function of the project.
+    Function(String),
     /// A new id.
     Uuidv7,
+    /// Only says that the setting for all queries does not apply here.
+    Client,
+}
+
+impl Source {
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(match text {
+            "login" => Self::Login,
+            "uuidv7" => Self::Uuidv7,
+            "client" => Self::Client,
+            _ if text.contains("::") && syn::parse_str::<syn::Path>(text).is_ok() => {
+                Self::Function(text.to_owned())
+            }
+            _ => bail!(
+                "{text:?} is not \"login\", \"uuidv7\", \"client\" or the path of a function like \"crate::auth::tenant_id\""
+            ),
+        })
+    }
+
+    /// Whether there is no value without a login.
+    pub fn is_caller(&self) -> bool {
+        matches!(self, Self::Login | Self::Function(_))
+    }
 }
 
 #[derive(Deserialize)]
@@ -54,7 +80,9 @@ struct Entry {
     returns: Option<Returns>,
     row: Option<String>,
     #[serde(default)]
-    params: BTreeMap<String, Source>,
+    params: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_private: Vec<String>,
     sql: String,
 }
 
@@ -274,13 +302,19 @@ impl Query {
         }
         let route = entry.route.as_deref().map(Route::parse).transpose()?;
         let sql = Sql::parse(&entry.sql)?;
+        let mut sources = BTreeMap::new();
+        for (name, source) in entry.params {
+            let source = Source::parse(&source).with_context(|| format!("params.{name}"))?;
+            sources.insert(name, source);
+        }
         let query = Self {
             name: name.to_owned(),
             route,
             returns: entry.returns,
             summary: entry.summary,
             row: entry.row,
-            sources: entry.params,
+            sources,
+            allow_private: entry.allow_private,
             sql,
         };
         query.check()?;
@@ -306,10 +340,55 @@ impl Query {
             if param.optional {
                 bail!("`:{name}?` is part of the path, so it cannot be optional");
             }
-            if self.sources.contains_key(name) {
+            if self
+                .sources
+                .get(name)
+                .is_some_and(|source| *source != Source::Client)
+            {
                 bail!("`{name}` is in the path and in params, keep one of them");
             }
         }
+        if let Some(route) = self.route.as_ref().filter(|route| !route.has_body())
+            && let Some(param) = self.sql.params.iter().find(|param| param.clearable)
+        {
+            bail!(
+                "`:{0}.sent` is for JSON bodies. A {1} request cannot send null, so `:{0}? is not null` says the same",
+                param.name,
+                route.method
+            );
+        }
+        Ok(())
+    }
+
+    /// Applies the settings for all queries. Without a route the caller gives every value.
+    pub fn apply(&mut self, defaults: &BTreeMap<String, Source>) -> Result<()> {
+        if self.route.is_some() {
+            for param in &self.sql.params {
+                let name = &param.name;
+                let Some(source) = defaults.get(name) else {
+                    continue;
+                };
+                if self.sources.contains_key(name) {
+                    continue;
+                }
+                let choice =
+                    format!("or write `params.{name} = \"client\"` if the client may choose it");
+                if self.is_in_path(name) {
+                    bail!(
+                        "[generate.params] in salvo.toml says where `:{name}` comes from, but it is in the path. \
+                         Give it another name there, {choice}"
+                    );
+                }
+                if param.optional {
+                    bail!(
+                        "`:{name}` always has a value because of [generate.params] in salvo.toml. \
+                         Write it without `?` or `.sent`, {choice}"
+                    );
+                }
+                self.sources.insert(name.clone(), source.clone());
+            }
+        }
+        self.sources.retain(|_, source| *source != Source::Client);
         Ok(())
     }
 
@@ -396,6 +475,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_for_all_queries_can_be_overruled_but_not_forgotten() {
+        let defaults = BTreeMap::from([("user_id".to_owned(), Source::Login)]);
+        let sources = |entry: &str| {
+            let mut entries: BTreeMap<String, Entry> = toml_edit::de::from_str(entry).unwrap();
+            let mut query = Query::new("a", entries.remove("a").unwrap()).unwrap();
+            query
+                .apply(&defaults)
+                .map(|()| query.sources)
+                .map_err(|error| error.to_string())
+        };
+        let login = Ok(BTreeMap::from([("user_id".to_owned(), Source::Login)]));
+        let nothing = Ok(BTreeMap::new());
+        let sql = "sql = 'select :user_id'";
+        assert_eq!(sources(&format!("[a]\n{sql}\nroute = 'GET /a'")), login);
+        assert_eq!(sources(&format!("[a]\n{sql}")), nothing);
+        assert_eq!(sources("[a]\nsql = 'select 1'\nroute = 'GET /a'"), nothing);
+        for route in ["GET /a", "GET /a/{user_id}"] {
+            let entry = format!("[a]\n{sql}\nroute = '{route}'\nparams.user_id = 'client'");
+            assert_eq!(sources(&entry), nothing);
+        }
+        let in_path = sources(&format!("[a]\n{sql}\nroute = 'GET /a/{{user_id}}'"));
+        assert!(in_path.unwrap_err().contains("it is in the path"));
+        let optional = sources("[a]\nsql = 'select :user_id?'\nroute = 'GET /a'");
+        assert!(optional.unwrap_err().contains("always has a value"));
+    }
+
+    #[test]
     fn explains_what_is_wrong() {
         for (source, expected) in [
             ("[a]\nsql = 'select 1'\nrout = 'x'", "rout"),
@@ -420,6 +526,14 @@ mod tests {
                 "with a route",
             ),
             ("[a]\nsql = 'select 1'\nparams.id = 'cookie'", "cookie"),
+            (
+                "[a]\nsql = 'select :id'\nroute = 'GET /a'\nparams.id = 'crate::1'",
+                "path of a function",
+            ),
+            (
+                "[a]\nsql = 'select :x::int, :x.sent'\nroute = 'GET /a'",
+                "is for JSON bodies",
+            ),
             ("[fn]\nsql = 'select 1'", "Rust function"),
             ("[a]\nsql = 'select 1'\nrow = 'user'", "Rust struct"),
         ] {

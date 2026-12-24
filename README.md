@@ -94,15 +94,23 @@ route = "POST /posts"
 returns = "one"
 row = "Post"
 params.id = "uuidv7"
-params.user_id = "login"
 sql = '''
 insert into posts (id, user_id, title, body) values (:id, :user_id, :title, :body?)
 returning id, title, body
 '''
 
+[update_post]
+route = "PATCH /posts/{id}"
+returns = "one"
+row = "Post"
+sql = '''
+update posts set title = coalesce(:title?, title), body = case when :body.sent then :body else body end
+where id = :id and user_id = :user_id
+returning id, title, body
+'''
+
 [delete_post]
 route = "DELETE /posts/{id}"
-params.user_id = "login"
 sql = "delete from posts where id = :id and user_id = :user_id"
 ```
 
@@ -116,21 +124,47 @@ That is all in a project from `salvo new`: the endpoints are under `/api` and in
 `queries::router(pool)`. You can also call `queries::posts::create_post(&pool, &params)` yourself, inside a transaction
 too. A query without a `route` only gets the function.
 
-- `:name` is a parameter and `:name?` one that may be left out. Values come from the path, then from the query string
-  or the JSON body, where `null` and left out are the same.
+- `:name` is a parameter and `:name?` one that may be left out and is then null. Values come from the path, then from
+  the query string or the JSON body. `:body.sent` is true when the client sent a value, and be it `null`, so
+  `update_post` can clear the body, while `coalesce(:title?, title)` keeps the old title.
 - `returns = "one"` answers 404 when no row matched. A query that returns nothing answers 204, or 404 when its path has a
   parameter and no row matched.
-- `params` marks values that the client must not choose: `"login"` is the id of the user who is logged in, `"uuidv7"` a
-  new id. If the table has `default uuidv7()` (Postgres 18), leave the id out of the SQL instead.
 - Types, including enums, and whether a column can be null come from the database. Queries are prepared there but never
   executed. A column on the far side of an outer join becomes an `Option`, and so does an expression unless it is
   known to have a value. End an alias with `!` or `?` to overrule that, as in `sum(price) as "total!"`.
-- A generated route is as open as its SQL. Filter by `:user_id` where a row belongs to a user, or add a hoop that
-  requires a login to the router of that file: `queries::posts::router(pool).hoop(require_auth)`.
 - Commit the generated code, but change the query file instead of the code. What is yours to edit is
   `src/query_error.rs`, which decides what a failed request answers.
 
 Building the project needs no database.
+
+### What clients can send and see
+
+A route takes and returns exactly what its SQL names. `returning id` returns only the id, and a parameter that is not
+in the SQL is ignored. For everything else, settings in `salvo.toml` apply to all queries, so that nobody has to
+remember them. `salvo new` has the first two, in other projects add them yourself:
+
+```toml
+[generate]
+private = ["password_hash", "posts.internal_note"]
+
+[generate.params]
+user_id = "login"
+tenant_id = "crate::auth::tenant_id"
+```
+
+- **Private columns.** `salvo generate` fails when a route returns one, also under another name or inside an expression.
+  Queries without a route may read them, but their structs leave them out of JSON. A route for admins can say
+  `allow_private = ["internal_note"]`. Views and SQL functions are not looked into.
+- **Values that the client must not choose.** In every route, `:user_id` is now the user who is logged in, and the route
+  answers 401 without a login. A path stands for a function of yours, `fn(&Depot) -> Option<T>`. A single query can set
+  its own, like `params.id = "uuidv7"` for a new id, or `params.user_id = "client"` where the client may choose. If the
+  table has `default uuidv7()` (Postgres 18), leave the id out of the SQL instead.
+- **No `select *` in a route,** and no whole rows as in `json_agg(posts)`. A column that is added to the table later
+  would show up in the API.
+- **Dates and flags that the server sets** go into the SQL: `updated_at = now()`, `where deleted_at is null`.
+
+A route is as open as its SQL. Compare with `:user_id` where a row belongs to a user, or add a hoop that requires a
+login to the router of that file: `queries::posts::router(pool).hoop(require_auth)`.
 
 ### API docs
 

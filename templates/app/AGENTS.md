@@ -18,8 +18,10 @@ functions in `src/queries/`, and return `QueryError`.
 ## Rules
 
 - Do not edit `src/queries/`, `salvo generate` overwrites it.
-- When rows belong to a user, let the SQL compare them with a parameter that has `params.user_id = "login"`. A route
-  without one is public.
+- When rows belong to a user, compare them with `:user_id` in the SQL. In a route that is always the user who is logged
+  in, because of `[generate.params]` in `salvo.toml`. A route without it is public.
+- A route returns exactly the columns that its SQL names, so name only what the client needs. Add columns that no client
+  may see to `private` in `salvo.toml`.
 - New ids are UUIDv7: `params.id = "uuidv7"`, or `Uuid::now_v7()` in Rust.
 - Before writing rate limits or file storage, look at `salvo list`.
 

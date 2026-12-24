@@ -71,6 +71,7 @@ sql = "select id, name, bio, role from users where id = :id"
 route = "GET /users/me"
 returns = "one"
 params.id = "login"
+allow_private = ["email"]
 sql = '''
 select u.id, u.email, t.name as team
 from users u left join teams t on t.id = u.team_id
@@ -88,13 +89,36 @@ sql = "insert into users (id, email, name, bio) values (:id, :email, :name, :bio
 route = "PATCH /users/{id}"
 sql = "update users set name = coalesce(:name?, name) where id = :id"
 
+[edit_user]
+route = "PUT /users/{id}"
+returns = "one"
+row = "User"
+sql = '''
+update users set
+  name = case when :name.sent then :name else name end,
+  bio = case when :bio.sent then :bio else bio end,
+  team_id = case when :team_id.sent then :team_id else team_id end
+where id = :id
+returning id, name, bio, role
+'''
+
+[colleagues]
+route = "GET /users/colleagues"
+returns = "many"
+params.team_id = "crate::auth::team_id"
+sql = "select name, bio is null as is_shy from users where team_id = :team_id order by id"
+
 [delete_user]
 route = "DELETE /users/{id}"
 sql = "delete from users where id = :id"
 
 [find_by_email]
 returns = "one"
-sql = "select id from users where email = :email"
+sql = "select id, email as address from users where email = :email"
+
+[rename_all_teams]
+route = "PUT /teams"
+sql = "update teams set name = case when :name.sent then :name else name end"
 "#;
 
 const ORDERS: &str = r#"
@@ -102,7 +126,6 @@ const ORDERS: &str = r#"
 route = "POST /orders"
 returns = "one"
 row = "Order"
-params.user_id = "login"
 sql = '''
 insert into orders (user_id, amount, note, due, at, roles, "type")
 values (:user_id, :amount, :note?, :due?, :at?, :roles, :type)
@@ -113,10 +136,30 @@ returning id, user_id, amount, note, due, at, roles, "type", created_at
 route = "GET /orders"
 returns = "many"
 row = "Order"
-params.user_id = "login"
 sql = '''
 select id, user_id, amount, note, due, at, roles, "type", created_at from orders
 where user_id = :user_id and (:after?::time is null or at > :after)
+'''
+
+[edit_order]
+route = "PATCH /orders/{id}"
+returns = "one"
+sql = '''
+update orders set
+  at = case when :at.sent then :at else at end,
+  note = case when :note.sent then :note else note end,
+  roles = coalesce(:roles?, roles)
+where id = :id and user_id = :user_id
+returning at, note, roles
+'''
+
+[orders_of]
+route = "GET /users/{user_id}/orders"
+returns = "one"
+params.user_id = "client"
+sql = '''
+select coalesce(jsonb_agg(o), '[]') as "orders!"
+from (select amount, "type" from orders where user_id = :user_id) o
 '''
 
 [total]
@@ -132,12 +175,19 @@ pub mod auth {
     pub fn user_id<T: std::str::FromStr>(depot: &salvo::Depot) -> Option<T> {
         depot.get::<String>("user").ok()?.parse().ok()
     }
+
+    pub fn team_id(depot: &salvo::Depot) -> Option<uuid::Uuid> {
+        depot.get::<String>("team").ok()?.parse().ok()
+    }
 }
 
 #[salvo::handler]
 async fn read_user(req: &mut salvo::Request, depot: &mut salvo::Depot) {
     if let Some(user) = req.header::<String>("x-user") {
         depot.insert("user", user);
+    }
+    if let Some(team) = req.header::<String>("x-team") {
+        depot.insert("team", team);
     }
 }
 
@@ -201,6 +251,14 @@ async fn the_api_docs_match() {
     assert_eq!(body.get("user_id"), None);
     assert_eq!(body["at"]["type"], json!(["string", "null"]));
     assert_eq!(body["due"]["format"], "date");
+
+    // A value that can be cleared looks like any other that may be left out.
+    let edit = &schemas["EditOrderBody"];
+    assert_eq!(edit.get("required"), None);
+    assert_eq!(edit["properties"]["at"]["type"], json!(["string", "null"]));
+    assert_eq!(edit["properties"].as_object().unwrap().len(), 3);
+    assert_eq!(schemas["EditUserBody"]["properties"]["team_id"]["format"], "uuid");
+    assert_eq!(codes(&doc["paths"]["/users/colleagues"]["get"]), ["200", "401", "500"]);
     assert_eq!(schemas["Order"]["properties"]["created_at"]["format"], "date-time");
     assert_eq!(schemas["Error"]["required"], json!(["error"]));
 }
@@ -213,6 +271,7 @@ impl Api {
         let request = match method {
             "GET" => TestClient::get(url),
             "PATCH" => TestClient::patch(url).json(&body),
+            "PUT" => TestClient::put(url).json(&body),
             "DELETE" => TestClient::delete(url),
             _ => TestClient::post(url).json(&body),
         };
@@ -292,6 +351,47 @@ async fn the_api_works() {
     assert_eq!(api.get("/orders?after=09:00:00", id).await.1, json!([row]));
     assert_eq!(api.get("/orders?after=10:00:00", id).await.1, json!([]));
     assert_eq!(api.get("/orders", bob_id).await.1, json!([]));
+    let orders = json!({"orders": [{"amount": 12.50, "type": "gift"}]});
+    assert_eq!(api.get(&format!("/users/{id}/orders"), "").await.1, orders);
+
+    // Left out, null and a value are three different things.
+    let path = format!("/orders/{}", row["id"].as_str().unwrap());
+    let edit = async |user: &str, body: Value| api.send("PATCH", &path, user, body).await;
+    assert_eq!(edit("", json!({"at": null})).await.0, 401);
+    assert_eq!(edit(bob_id, json!({"at": null})).await.0, 404);
+    let mut order = json!({"at": "09:30:00", "note": {"a": [1]}, "roles": ["admin", "read-only"]});
+    assert_eq!(edit(id, json!({})).await.1, order);
+    order["at"] = Value::Null;
+    assert_eq!(edit(id, json!({"at": null, "roles": null})).await.1, order);
+    order["at"] = json!("10:00:00");
+    order["note"] = Value::Null;
+    assert_eq!(edit(id, json!({"at": "10:00:00", "note": null})).await.1, order);
+    assert_eq!(edit(id, json!({"at": 1})).await.0, 400);
+
+    let path = format!("/users/{bob_id}");
+    let edit = async |body: Value| api.send("PUT", &path, "", body).await;
+    assert_eq!(edit(json!({"name": "Bobby"})).await.1["bio"], "hi");
+    let (_, row) = edit(json!({"bio": null})).await;
+    assert_eq!((&row["name"], &row["bio"]), (&json!("Bobby"), &Value::Null));
+    let (status, body) = edit(json!({"name": null})).await;
+    assert_eq!((status, &body["error"]["code"]), (400, &json!("INVALID_VALUE")));
+
+    // The team comes from the login, too.
+    let team: uuid::Uuid = sqlx::query_scalar("insert into teams (name) values ('Red') returning id")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edit(json!({"team_id": team})).await.0, 200);
+    let colleagues = async |team: String| {
+        let url = "http://127.0.0.1/users/colleagues?team_id=x";
+        let mut res = TestClient::get(url).add_header("x-team", team, true).send(&api.0).await;
+        res.take_json::<Value>().await.unwrap()
+    };
+    assert_eq!(colleagues(team.to_string()).await, json!([{"name": "Bobby", "is_shy": true}]));
+    assert_eq!(colleagues("none".into()).await["error"]["code"], "UNAUTHORIZED");
+    assert_eq!(edit(json!({"team_id": null})).await.0, 200);
+    assert_eq!(colleagues(team.to_string()).await, json!([]));
+    assert_eq!(api.send("PUT", "/teams", "", json!({})).await.0, 204);
 
     // Update and delete.
     let path = format!("/users/{bob_id}");
@@ -313,8 +413,13 @@ async fn the_api_works() {
         bio: None,
     };
     users::create_user(&mut *transaction, &params).await.unwrap();
-    let found = users::find_by_email(&mut *transaction, "eve@example.com").await.unwrap();
-    assert_eq!(found.unwrap().id, params.id);
+    let found = users::find_by_email(&mut *transaction, "eve@example.com").await.unwrap().unwrap();
+    assert_eq!((found.id, found.address.as_str()), (params.id, "eve@example.com"));
+    // Private columns stay out of the JSON, even under another name.
+    assert_eq!(serde_json::to_value(&found).unwrap(), json!({"id": params.id}));
+    let params = users::EditUserParams { id: params.id, name: None, bio: Some(Some("!".into())), team_id: Some(None) };
+    let edited = users::edit_user(&mut *transaction, &params).await.unwrap().unwrap();
+    assert_eq!((edited.name.as_str(), edited.bio.as_deref()), ("Eve", Some("!")));
     transaction.rollback().await.unwrap();
     assert!(users::find_by_email(&pool, "eve@example.com").await.unwrap().is_none());
     let total = orders::total(&pool).await.unwrap().unwrap();
@@ -329,7 +434,10 @@ fn demo(files: &[(&str, &str)]) -> TempDir {
     write(
         root.path(),
         "salvo.toml",
-        &format!("{settings}\n[generate]\nlogin = \"crate::auth::user_id\"\n"),
+        &format!(
+            "{settings}\n[generate]\nlogin = \"crate::auth::user_id\"\nprivate = [\"users.email\"]\n\
+             \n[generate.params]\nuser_id = \"login\"\n"
+        ),
     );
     for (path, text) in files {
         write(root.path(), path, text);
@@ -576,6 +684,35 @@ fn every_wrong_query_is_explained_at_once() {
             "sql = 'delete from users; delete from orders'",
             "multiple commands",
         ),
+        (
+            "route = 'GET /1'\nreturns = 'one'\nsql = 'select u.*, t.name as team from users u left join teams t on true'",
+            "Instead of `*`, choose from: id, name, bio, role, team_id, team",
+        ),
+        (
+            "route = 'GET /2'\nreturns = 'one'\nsql = 'select x.login from (select email as login from users) x'",
+            "returns `email` as `login`, but `email` is private",
+        ),
+        (
+            "route = 'GET /3'\nreturns = 'one'\nsql = 'select id, lower(email) as \"email!\" from users'",
+            "returns `email`, which is private in salvo.toml",
+        ),
+        (
+            "route = 'GET /4'\nreturns = 'one'\nsql = 'select id from users union select max(email)::uuid from users'",
+            "returns `email` as `id`",
+        ),
+        (
+            "route = 'GET /5'\nreturns = 'many'\nsql = 'select id, (select json_agg(o) from orders o) as orders from users'",
+            "`orders` has whole rows of `o`",
+        ),
+        (
+            "route = 'GET /6'\nreturns = 'one'\nallow_private = ['mail']\nsql = 'select id from users'",
+            "no private column with this name",
+        ),
+        (
+            "route = 'POST /7'\nreturns = 'one'\nsql = 'merge into teams t using users u on t.id = u.team_id \
+             when matched then update set name = :name returning t.*'",
+            "Instead of `*`, choose from: id, name",
+        ),
     ];
     let file: String = cases
         .iter()
@@ -599,8 +736,32 @@ fn every_wrong_query_is_explained_at_once() {
     }
     assert_eq!(before, snapshot(root.path()));
 
-    // Names are only compared once every query makes sense to the database.
+    // A misspelled setting protects nothing.
+    let settings = read(&root, "salvo.toml");
+    write(
+        root.path(),
+        "queries/bad.toml",
+        "[x]\nsql = 'delete from users where id = :user_id'\n",
+    );
+    let generate = ["generate", "--database-url", &database.url()];
+    assert_eq!(succeed(&root, &generate)["notes"], serde_json::json!([]));
+    write(
+        root.path(),
+        "salvo.toml",
+        &settings.replace("user_id = ", "usr_id = "),
+    );
+    let notes = succeed(&root, &generate)["notes"].to_string();
+    assert!(notes.contains("No query uses `:usr_id`"), "{notes}");
+    write(
+        root.path(),
+        "salvo.toml",
+        &settings.replace("users.email", "users.mail"),
+    );
+    let (_, json) = salvo(&root, &generate);
+    assert_eq!(json["error"]["code"], "INVALID_SETTINGS");
+    assert!(json["error"]["message"].to_string().contains("no column"));
 
+    // Names are only compared once every query makes sense to the database.
     execute(
         &database.url(),
         "create type query_error as enum ('a'); create type \"1_status\" as enum ('a');",
@@ -686,6 +847,25 @@ fn explains_what_it_needs_before_it_starts() {
     assert!(message.contains("queries/b.toml [x]: queries/a.toml [x] already answers GET /a/{}"));
     assert!(message.contains("queries/c.toml [x]: use `:name`"));
     assert!(message.contains("queries/a.toml [x] would answer GET /a/new first"));
+
+    let query =
+        "[x]\nroute = 'GET /{user_id}'\nreturns = 'one'\nsql = 'select :user_id::int as x'\n";
+    let root = demo(&[("queries/a.toml", query)]);
+    let (name, message) = code(&root, &["generate"]);
+    assert_eq!(name, "INVALID_QUERY");
+    assert!(message.contains("it is in the path"), "{message}");
+    let settings = read(&root, "salvo.toml");
+    for (source, expected) in [
+        ("uuidv7", "queries that insert a row"),
+        ("client", "only for a single query"),
+        ("cookie", "path of a function"),
+    ] {
+        let changed = settings.replace("user_id = \"login\"", &format!("user_id = \"{source}\""));
+        write(root.path(), "salvo.toml", &changed);
+        let (name, message) = code(&root, &["generate"]);
+        assert_eq!(name, "INVALID_SETTINGS");
+        assert!(message.contains(expected), "{message}");
+    }
 
     let root = demo(&[("queries/a.toml", "[x]\nsql = 'delete from users'\n")]);
     assert_eq!(code(&root, &["generate"]).0, "NO_DATABASE_URL");

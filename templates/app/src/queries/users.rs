@@ -46,6 +46,7 @@ returning id, email, name, created_at",
 #[salvo(schema(name = "FindLoginRow"))]
 pub struct FindLoginRow {
     pub id: Uuid,
+    #[serde(skip_serializing)]
     pub password_hash: String,
 }
 
@@ -60,9 +61,9 @@ pub async fn find_login(
 }
 
 /// The user who is logged in
-pub async fn get_me(db: impl PgExecutor<'_>, id: Uuid) -> sqlx::Result<Option<User>> {
+pub async fn get_me(db: impl PgExecutor<'_>, user_id: Uuid) -> sqlx::Result<Option<User>> {
     sqlx::query_as("select id, email, name, created_at from users where id = $1")
-        .bind(id)
+        .bind(user_id)
         .fetch_optional(db)
         .await
 }
@@ -75,15 +76,16 @@ pub async fn get_me(db: impl PgExecutor<'_>, id: Uuid) -> sqlx::Result<Option<Us
     status_codes(200, 401, 404, 500),
 )]
 async fn handle_get_me(depot: &Depot) -> Result<Json<User>, QueryError> {
-    let login_id: Uuid = crate::hoops::jwt_auth::user_id(depot).ok_or(QueryError::Unauthorized)?;
-    let row = self::get_me(pool(depot)?, login_id).await?;
+    let login_user_id: Uuid =
+        crate::hoops::jwt_auth::user_id(depot).ok_or(QueryError::Unauthorized)?;
+    let row = self::get_me(pool(depot)?, login_user_id).await?;
     row.map(Json).ok_or(QueryError::NotFound)
 }
 
 #[derive(Debug, Clone)]
 pub struct UpdateMeParams {
     pub name: Option<String>,
-    pub id: Uuid,
+    pub user_id: Uuid,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -102,7 +104,7 @@ pub async fn update_me(
 returning id, email, name, created_at",
     )
     .bind(&params.name)
-    .bind(params.id)
+    .bind(params.user_id)
     .fetch_optional(db)
     .await
 }
@@ -116,11 +118,12 @@ returning id, email, name, created_at",
     status_codes(200, 400, 401, 404, 409, 413, 500),
 )]
 async fn handle_update_me(req: &mut Request, depot: &Depot) -> Result<Json<User>, QueryError> {
-    let login_id: Uuid = crate::hoops::jwt_auth::user_id(depot).ok_or(QueryError::Unauthorized)?;
+    let login_user_id: Uuid =
+        crate::hoops::jwt_auth::user_id(depot).ok_or(QueryError::Unauthorized)?;
     let body: UpdateMeBody = req.parse_json().await?;
     let params = UpdateMeParams {
         name: body.name,
-        id: login_id,
+        user_id: login_user_id,
     };
     let row = self::update_me(pool(depot)?, &params).await?;
     row.map(Json).ok_or(QueryError::NotFound)

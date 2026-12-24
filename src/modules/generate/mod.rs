@@ -3,11 +3,13 @@
 
 mod nullable;
 mod postgres;
+mod private;
 mod query_file;
 mod render;
 mod sql;
 mod types;
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,8 +20,9 @@ use semver::VersionReq;
 use serde::Serialize;
 
 use self::postgres::Database;
-use self::query_file::{QueryFile, Route};
-use self::render::{Login, MARKER, Schemas, Settings, Typed};
+use self::private::Rules;
+use self::query_file::{QueryFile, Route, Source};
+use self::render::{MARKER, Schemas, Settings, Typed};
 use self::types::{Enums, RustType};
 use super::add::{self, FileChange, declare_module, file_changes, relative, rust_path};
 use super::config::{Config, Installed};
@@ -53,22 +56,36 @@ const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queri
   params.id = "uuidv7"
   sql = "insert into users (id, name, bio) values (:id, :name, :bio?) returning id, name, bio"
 
-  [delete_user]
-  route = "DELETE /users/{id}"
-  sql = "delete from users where id = :id"
+  [update_user]
+  route = "PATCH /users/{id}"
+  sql = '''
+  update users set name = coalesce(:name?, name), bio = case when :bio.sent then :bio else bio end
+  where id = :id
+  '''
+
+What the client sends and gets is exactly what the SQL names. A parameter or column that is not there does not
+exist for the client, and other fields in the request are ignored.
 
 Keys:
-  sql      `:name` is a parameter, `:name?` one that may be left out and is then null. In a JSON body, null and
-           left out are the same, so `coalesce(:bio?, bio)` can change a value but not clear it.
+  sql      `:name` is a parameter, `:name?` one that may be left out and is then null. `coalesce(:name?, name)`
+           keeps the old value then. It also does for a null in the JSON body, so to let clients clear a value,
+           ask with `:bio.sent` whether there was one, as above.
+           In a route, the columns that it returns need names: `*` and whole rows, as in `json_agg(posts)`, are
+           refused.
   returns  "one" (404 without a row) or "many". Leave it out when the SQL returns no columns: the route then
            answers 204, or 404 when it has a parameter in the path and no row matched.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
   summary  What it does, for the function and the API docs.
   row      Name of the row struct. Queries in one file that return the same columns can share it.
-  params   Only with a route: parameters that the client must not choose. "login" is the id of the user who
-           is logged in (401 without a login), "uuidv7" a new id. Use the first to limit a query to the
-           user's own rows, as in `where id = :id and user_id = :user_id`.
+  params   Only with a route: parameters that the client must not choose.
+           "login"   the id of the user who is logged in, 401 without a login. Limits a query to the user's own
+                     rows: `where id = :id and user_id = :user_id`
+           "uuidv7"  a new id
+           a path    a function of yours, e.g. "crate::auth::tenant_id". It is a `fn(&Depot) -> Option<T>`,
+                     and none means 401
+           "client"  the client may choose, although [generate.params] in salvo.toml says something else
+  allow_private  Columns that this route returns although they are private in salvo.toml.
 
 Types come from the database in DATABASE_URL, which needs the current schema. Queries are prepared
 there but never executed. End a column alias with `!` or `?` to overrule whether it can be null, as in
@@ -80,7 +97,15 @@ Settings in salvo.toml, all optional:
   [generate]
   queries = "queries"             # relative to salvo.toml
   output = "src/queries"          # relative to the crate
-  login = "crate::auth::user_id"  # fn(&Depot) -> Option<T>, found by itself with `salvo add jwt-auth`"#;
+  login = "crate::auth::user_id"  # fn(&Depot) -> Option<T>, found by itself with `salvo add jwt-auth`
+  # Columns that no route may return, also under another name or inside an expression. Queries without a route
+  # may, but their structs leave them out of JSON. What a view or an SQL function returns is not looked into.
+  private = ["password_hash", "posts.internal_note"]
+
+  # `params` for every query with a route, so that nobody forgets it. Set these two up first.
+  [generate.params]
+  user_id = "login"
+  tenant_id = "crate::auth::tenant_id""#;
 
 #[derive(clap::Args, Debug)]
 #[command(after_long_help = HELP)]
@@ -104,6 +129,7 @@ pub struct Report {
     queries: Vec<Generated>,
     files: Vec<FileChange>,
     dependencies: Vec<String>,
+    notes: Vec<String>,
     next: Vec<String>,
 }
 
@@ -135,13 +161,14 @@ pub fn run(args: &Args) -> Result<Report> {
     }
     let workspace = Workspace::load(&root)?;
     let package = workspace.package(&config.package)?;
-    let files = read_files(&root, &config)?;
+    let defaults = defaults(&config)?;
+    let files = read_files(&root, &config, &defaults)?;
     let url = database_url(args, &root, package)?;
     let mut enums = Enums::new();
     let typed = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(describe(&files, &url, &mut enums))?;
+        .block_on(describe(&files, &url, &config.generate.private, &mut enums))?;
 
     let mut plan = Plan::default();
     let mut added = Vec::new();
@@ -167,14 +194,16 @@ pub fn run(args: &Args) -> Result<Report> {
             Some(module.module)
         }
     };
-    let uses_login = typed.iter().flatten().any(Typed::uses_login);
+    let uses_login = typed
+        .iter()
+        .flatten()
+        .any(|typed| typed.uses(&Source::Login));
     let settings = Settings {
         error_module,
-        login: if uses_login {
-            Some(login(&root, &config, package)?)
-        } else {
-            None
-        },
+        login: uses_login
+            .then(|| login(&root, &config, package))
+            .transpose()?,
+        bearer: config.generate.login.is_none() && config.modules.contains_key("jwt-auth"),
         schemas: Schemas::new(&files, &typed, &enums),
     };
 
@@ -197,7 +226,8 @@ pub fn run(args: &Args) -> Result<Report> {
                 next.push(step);
             }
         }
-        next.extend(mounting_steps(&module, &settings));
+        let needs_login = typed.iter().flatten().any(Typed::needs_login);
+        next.extend(mounting_steps(&module, &settings, needs_login));
     }
 
     let changes = file_changes(&plan, &root);
@@ -230,13 +260,28 @@ pub fn run(args: &Args) -> Result<Report> {
             .collect(),
         files: changes,
         dependencies: added,
+        notes: unused(&defaults, &files),
         next,
     })
 }
 
-fn mounting_steps(module: &str, settings: &Settings) -> [String; 3] {
-    let bearer = settings.login.as_ref().is_some_and(|login| login.bearer);
-    let (scheme, imports) = if bearer {
+/// Names under `[generate.params]` that nothing uses are likely misspelled, and then clients choose
+/// the value.
+fn unused(defaults: &BTreeMap<String, Source>, files: &[QueryFile]) -> Vec<String> {
+    let queries = || files.iter().flat_map(|file| &file.queries);
+    defaults
+        .keys()
+        .filter(|name| {
+            !queries().any(|query| query.sql.params.iter().any(|param| param.name == **name))
+        })
+        .map(|name| {
+            format!("No query uses `:{name}`, which is under [generate.params] in salvo.toml. Check its spelling.")
+        })
+        .collect()
+}
+
+fn mounting_steps(module: &str, settings: &Settings, needs_login: bool) -> [String; 3] {
+    let (scheme, imports) = if settings.bearer && needs_login {
         (
             ".add_security_scheme(\"bearer\", SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)))",
             " `SecurityScheme` is in `salvo::oapi`, `Http` and `HttpAuthScheme` in `salvo::oapi::security`.",
@@ -270,7 +315,34 @@ fn invalid(problems: &[String]) -> anyhow::Error {
     Failure::error("INVALID_QUERY", problems.join("\n"))
 }
 
-fn read_files(root: &Path, config: &Config) -> Result<Vec<QueryFile>> {
+fn invalid_settings(problem: impl Display) -> anyhow::Error {
+    Failure::error(
+        "INVALID_SETTINGS",
+        format!("[generate] in salvo.toml: {problem}"),
+    )
+}
+
+/// Where parameters come from unless a query says something else.
+fn defaults(config: &Config) -> Result<BTreeMap<String, Source>> {
+    let read = |(name, text): (&String, &String)| {
+        let problem = match Source::parse(text) {
+            Ok(Source::Uuidv7) => format!(
+                "a new id is for queries that insert a row, write `params.{name} = \"uuidv7\"` there"
+            ),
+            Ok(Source::Client) => "\"client\" is only for a single query".to_owned(),
+            Ok(source) => return Ok((name.clone(), source)),
+            Err(error) => error.to_string(),
+        };
+        Err(invalid_settings(format!("params.{name}: {problem}")))
+    };
+    config.generate.params.iter().map(read).collect()
+}
+
+fn read_files(
+    root: &Path,
+    config: &Config,
+    defaults: &BTreeMap<String, Source>,
+) -> Result<Vec<QueryFile>> {
     let directory = root.join(&config.generate.queries);
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&directory)
         .into_iter()
@@ -295,7 +367,13 @@ fn read_files(root: &Path, config: &Config) -> Result<Vec<QueryFile>> {
     let mut problems = Vec::new();
     let mut files = Vec::new();
     for path in &paths {
-        files.push(QueryFile::read(root, path, &mut problems)?);
+        let mut file = QueryFile::read(root, path, &mut problems)?;
+        for query in &mut file.queries {
+            if let Err(problem) = query.apply(defaults) {
+                problems.push(format!("{} [{}]: {problem}", file.path, query.name));
+            }
+        }
+        files.push(file);
     }
     check_routes(&files, &mut problems);
     if problems.is_empty() {
@@ -364,16 +442,24 @@ fn database_url(args: &Args, root: &Path, package: &Package) -> Result<String> {
 async fn describe<'a>(
     files: &'a [QueryFile],
     url: &str,
+    private: &[String],
     enums: &mut Enums,
 ) -> Result<Vec<Vec<Typed<'a>>>> {
     let mut database = Database::connect(url).await?;
+    let columns = database.columns().await?;
+    let rules = Rules::new(private, columns)
+        .map_err(|error| invalid_settings(format!("private: {error}")))?;
     let mut problems = Vec::new();
     let mut typed = Vec::new();
     for file in files {
         let mut queries = Vec::new();
         for query in &file.queries {
             let result = database.describe(&query.sql).await?;
-            match result.and_then(|description| Typed::new(query, &description, enums)) {
+            let result = result.and_then(|description| {
+                let typed = Typed::new(query, &description, enums)?;
+                Ok(typed.hide(&rules.check(query, &description)?))
+            });
+            match result {
                 Ok(query) => queries.push(query),
                 Err(problem) => problems.push(format!("{} [{}]: {problem}", file.path, query.name)),
             }
@@ -388,20 +474,15 @@ async fn describe<'a>(
 }
 
 /// The function that returns the id of the user who is logged in.
-fn login(root: &Path, config: &Config, package: &Package) -> Result<Login> {
+fn login(root: &Path, config: &Config, package: &Package) -> Result<String> {
     if let Some(function) = &config.generate.login {
-        return Ok(Login {
-            function: function.clone(),
-            bearer: false,
-        });
+        return Ok(function.clone());
     }
     if let Some(installed) = config.modules.get("jwt-auth") {
         let source = std::fs::read_to_string(root.join(&installed.path)).unwrap_or_default();
         if source.contains("fn user_id") {
-            return Ok(Login {
-                function: format!("{}::user_id", module_path(root, package, installed)?),
-                bearer: true,
-            });
+            let module = module_path(root, package, installed)?;
+            return Ok(format!("{module}::user_id"));
         }
         return Err(Failure::error(
             "NO_LOGIN",
@@ -660,6 +741,9 @@ impl Display for Report {
         }
         if !self.dependencies.is_empty() {
             write!(f, "\n  crates  {}", self.dependencies.join(", "))?;
+        }
+        for note in &self.notes {
+            write!(f, "\n\nNote: {note}")?;
         }
         if !self.next.is_empty() {
             write!(f, "\n\nNext:")?;
