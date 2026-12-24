@@ -135,7 +135,7 @@ impl Scribe for AuthError {
         let (status, code, message) = match self {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "log in first"),
             Self::Internal(detail) => {
-                eprintln!("jwt_auth: {detail}");
+                tracing::error!(detail, "jwt_auth failed");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "INTERNAL_ERROR",

@@ -13,6 +13,7 @@ next = [
 jsonwebtoken = { version = "12", supports = "^12", features = ["aws_lc_rs"] }
 salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.2, <3" }
 serde = { version = "1", supports = "^1", features = ["derive"] }
+tracing = { version = "0.1", supports = "^0.1" }
 
 [dev-dependencies]
 salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.2, <3", features = ["test"] }
@@ -21,4 +22,4 @@ tokio = { version = "1", supports = "^1", features = ["macros", "rt"] }
 [[env]]
 name = "JWT_SECRET"
 help = "Signs login tokens. At least 32 characters, the same on every replica."
-secret = true
+generate = true

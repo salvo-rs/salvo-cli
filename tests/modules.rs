@@ -1,4 +1,4 @@
-//! `salvo init`, `add` and `diff` against small projects in temporary directories.
+//! `salvo init`, `add`, `diff` and `update` against small projects in temporary directories.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -261,8 +261,8 @@ fn a_generated_secret_goes_only_into_an_ignored_env_file() {
     }
 }
 
-#[test]
-fn diff_separates_local_changes_from_new_upstream_ones() {
+/// A project with `jwt-auth` from a registry inside it, so that tests can publish new versions.
+fn with_own_registry() -> TempDir {
     let root = single_crate(SALVO);
     let registry = Path::new(env!("CARGO_MANIFEST_DIR")).join("registry/jwt-auth");
     for file in ["module.toml", "module.rs"] {
@@ -272,34 +272,141 @@ fn diff_separates_local_changes_from_new_upstream_ones() {
     succeed(&root, &["init"]);
     succeed(&root, &["add", "jwt-auth", "--from", "shared"]);
     assert!(read(&root, "salvo.toml").contains("from = \"shared\""));
+    root
+}
 
+fn edit(root: &TempDir, path: &str, from: &str, to: &str) {
+    let text = read(root, path);
+    assert!(text.contains(from), "{path} has no {from}");
+    write(root.path(), path, &text.replace(from, to));
+}
+
+const INSTALLED: &str = "src/hoops/jwt_auth.rs";
+const PUBLISHED: &str = "shared/jwt-auth/module.rs";
+
+#[test]
+fn diff_separates_local_changes_from_new_upstream_ones() {
+    let root = with_own_registry();
     let clean = succeed(&root, &["diff"]);
     assert_eq!(clean["modules"][0]["local"], Value::Null);
     assert_eq!(clean["modules"][0]["upstream"], Value::Null);
 
-    let edit = |path: &str, from: &str, to: &str| {
-        let text = read(&root, path);
-        assert!(text.contains(from));
-        write(root.path(), path, &text.replace(from, to));
-    };
-    edit("src/hoops/jwt_auth.rs", "log in first", "please log in");
-    edit("shared/jwt-auth/module.rs", "\"Bearer \"", "\"bearer \"");
+    edit(&root, INSTALLED, "log in first", "please log in");
+    edit(&root, PUBLISHED, "\"Bearer \"", "\"bearer \"");
     let changed = &succeed(&root, &["diff", "jwt-auth"])["modules"][0];
-    let (local, upstream) = (
-        changed["local"].as_str().unwrap(),
-        changed["upstream"].as_str().unwrap(),
-    );
+    let local = changed["local"].as_str().unwrap();
+    let upstream = changed["upstream"].as_str().unwrap();
     assert!(local.contains("please log in") && !local.contains("bearer "));
     assert!(upstream.contains("\"bearer \"") && !upstream.contains("please log in"));
 }
 
+#[test]
+fn update_replaces_an_unchanged_module_and_adds_new_requirements() {
+    let root = with_own_registry();
+    let status = |report: &Value| report["modules"][0]["status"].as_str().unwrap().to_owned();
+    let before = snapshot(root.path());
+    assert_eq!(status(&succeed(&root, &["update"])), "up_to_date");
+    assert_eq!(snapshot(root.path()), before);
+
+    edit(&root, PUBLISHED, "\"Bearer \"", "\"bearer \"");
+    edit(
+        &root,
+        "shared/jwt-auth/module.toml",
+        "[dev-dependencies]",
+        "hex = { version = \"0.4\", supports = \"^0.4\" }\n\n[dev-dependencies]",
+    );
+    let manifest = read(&root, "shared/jwt-auth/module.toml")
+        + "\n[[env]]\nname = \"JWT_ISSUER\"\nhelp = \"Who signs.\"\n";
+    write(root.path(), "shared/jwt-auth/module.toml", &manifest);
+    let before = snapshot(root.path());
+    assert_eq!(status(&succeed(&root, &["update", "--dry-run"])), "updated");
+    assert_eq!(snapshot(root.path()), before);
+
+    let report = succeed(&root, &["update", "jwt-auth"]);
+    assert_eq!(status(&report), "updated");
+    assert_eq!(report["dependencies"], serde_json::json!(["hex"]));
+    let next = report["next"].to_string();
+    assert!(next.contains("Set JWT_ISSUER") && !next.contains("Set JWT_SECRET"));
+    assert_eq!(read(&root, INSTALLED), read(&root, PUBLISHED));
+    assert!(read(&root, "Cargo.toml").contains("hex = \"0.4\""));
+    assert_eq!(status(&succeed(&root, &["update"])), "up_to_date");
+}
+
+#[test]
+fn update_keeps_local_changes_and_line_endings() {
+    let root = with_own_registry();
+    edit(&root, INSTALLED, "log in first", "please log in");
+    edit(&root, INSTALLED, "\n", "\r\n");
+    edit(&root, PUBLISHED, "\"Bearer \"", "\"bearer \"");
+    let report = succeed(&root, &["update"]);
+    assert_eq!(report["modules"][0]["status"], "merged");
+
+    let expected = read(&root, PUBLISHED)
+        .replace("log in first", "please log in")
+        .replace('\n', "\r\n");
+    assert_eq!(read(&root, INSTALLED), expected);
+    let diff = &succeed(&root, &["diff"])["modules"][0];
+    assert!(diff["local"].as_str().unwrap().contains("please log in"));
+    assert_eq!(diff["upstream"], Value::Null);
+}
+
+#[test]
+fn update_marks_conflicts_and_waits_until_they_are_resolved() {
+    let root = with_own_registry();
+    edit(&root, INSTALLED, "log in first", "please log in");
+    edit(&root, PUBLISHED, "log in first", "sign in first");
+    let (code, report) = salvo(&root, &["update"]);
+    assert_eq!(
+        (code, &report["modules"][0]["status"]),
+        (5, &"conflict".into())
+    );
+    assert!(report["next"][0].as_str().unwrap().contains(INSTALLED));
+    let text = read(&root, INSTALLED);
+    for part in ["<<<<<<< ", "please log in", "sign in first", ">>>>>>> "] {
+        assert!(text.contains(part), "no {part}");
+    }
+
+    edit(&root, PUBLISHED, "\"Bearer \"", "\"bearer \"");
+    let (code, error) = salvo(&root, &["update"]);
+    assert_eq!(
+        (code, &error["error"]["code"]),
+        (1, &"UNRESOLVED_CONFLICT".into())
+    );
+    assert_eq!(read(&root, INSTALLED), text);
+}
+
+#[test]
+fn a_library_module_goes_next_to_the_crate_root() {
+    let root = single_crate(SALVO);
+    write(root.path(), ".env", "PORT=1\n");
+    write(root.path(), ".env.example", "PORT=\n");
+    succeed(&root, &["init"]);
+    let added = succeed(&root, &["add", "s3"]);
+    assert_eq!(added["path"], "src/s3.rs");
+    assert_eq!(added["module"], "crate::s3");
+    assert_eq!(
+        read(&root, "src/main.rs"),
+        "mod error;\nmod s3;\n\nfn main() {}\n"
+    );
+    // Credentials come from the provider, so the user is asked for them.
+    let next = added["next"].to_string();
+    assert!(next.contains("Set S3_SECRET_ACCESS_KEY"));
+    assert!(!next.contains("Set S3_ENDPOINT"));
+    assert!(read(&root, ".env.example").contains("\nS3_ENDPOINT=\n"));
+    assert_eq!(read(&root, ".env"), "PORT=1\n");
+}
+
 /// Slow, like the next one: compiles Salvo.
 #[test]
-fn an_added_module_passes_its_own_tests() {
+fn every_module_passes_its_own_tests() {
     let root = single_crate(SALVO);
     succeed(&root, &["init"]);
-    succeed(&root, &["add", "jwt-auth"]);
-    run_module_tests(&root, "jwt_auth");
+    let registry = Path::new(env!("CARGO_MANIFEST_DIR")).join("registry");
+    for entry in fs::read_dir(registry).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        succeed(&root, &["add", &name]);
+    }
+    run_module_tests(&root, "tests::");
 }
 
 #[test]
@@ -326,5 +433,5 @@ fn run_module_tests(root: &TempDir, name: &str) {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("3 passed"), "{stdout}");
+    assert!(stdout.matches("tests::").count() >= 3, "{stdout}");
 }

@@ -38,11 +38,14 @@ pub struct Manifest {
     pub next: Vec<String>,
 }
 
-/// Decides which directory from `salvo.toml` the module goes into.
+/// Decides which directory the module goes into.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
+    /// The `hoops` directory from `salvo.toml`.
     Hoop,
+    /// Next to the crate root.
+    Library,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,9 +64,18 @@ pub struct Dependency {
 pub struct EnvVar {
     pub name: String,
     pub help: String,
-    /// Generate a random value for `.env`.
+    /// Write a random value to `.env`.
     #[serde(default)]
-    pub secret: bool,
+    pub generate: bool,
+    /// The module works without it, so it only appears in `.env.example`.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl EnvVar {
+    pub fn step(&self) -> String {
+        format!("Set {}. {}", self.name, self.help)
+    }
 }
 
 impl Module {

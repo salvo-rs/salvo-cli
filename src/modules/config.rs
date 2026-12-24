@@ -58,6 +58,27 @@ impl Config {
     }
 }
 
+impl Config {
+    /// The named module, or all of them.
+    pub fn selected<'a>(
+        &'a self,
+        name: Option<&'a str>,
+    ) -> Result<impl Iterator<Item = (&'a String, &'a Installed)>> {
+        if let Some(name) = name
+            && !self.modules.contains_key(name)
+        {
+            return Err(Failure::error(
+                "NOT_INSTALLED",
+                format!("`{name}` is not installed, add it with `salvo add {name}`"),
+            ));
+        }
+        Ok(self
+            .modules
+            .iter()
+            .filter(move |(installed, _)| name.is_none_or(|name| name == *installed)))
+    }
+}
+
 /// Records an installed module, leaving the rest of the file as the user wrote it.
 pub fn record(plan: &mut Plan, root: &Path, name: &str, installed: &Installed) -> Result<()> {
     let path = root.join(FILE);

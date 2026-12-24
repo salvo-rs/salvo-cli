@@ -8,8 +8,8 @@ use super::config::{Config, Installed, original_path, record};
 use super::detect::{Package, Workspace};
 use super::init::slashes;
 use super::plan::Plan;
-use super::registry::{Kind, Module};
-use super::{Failure, declare, dependencies, env_file};
+use super::registry::{EnvVar, Kind, Manifest, Module};
+use super::{Failure, Outcome, declare, dependencies, env_file};
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -51,9 +51,9 @@ enum Status {
 }
 
 #[derive(Serialize)]
-struct FileChange {
-    path: String,
-    action: &'static str,
+pub struct FileChange {
+    pub path: String,
+    pub action: &'static str,
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -83,9 +83,10 @@ pub fn run(args: &Args) -> Result<Report> {
             format!("`{rust_name}` is not a valid Rust module name"),
         ));
     }
-    let directory = package.directory().join(match manifest.kind {
-        Kind::Hoop => &config.hoops,
-    });
+    let directory = match manifest.kind {
+        Kind::Hoop => package.directory().join(&config.hoops),
+        Kind::Library => package.source_directory()?.to_owned(),
+    };
     let target = directory.join(format!("{rust_name}.rs"));
     if target.exists() || directory.join(rust_name).exists() {
         return Err(Failure::error(
@@ -98,34 +99,11 @@ pub fn run(args: &Args) -> Result<Report> {
         ));
     }
 
-    dependencies::check_versions(
-        package,
-        manifest
-            .dependencies
-            .iter()
-            .chain(&manifest.dev_dependencies),
-    )?;
     let mut plan = Plan::default();
-    let mut added = Vec::new();
-    for (wanted, dev) in [
-        (&manifest.dependencies, false),
-        (&manifest.dev_dependencies, true),
-    ] {
-        for (name, wanted) in wanted {
-            added.extend(dependencies::require(
-                &mut plan, &workspace, package, name, wanted, dev,
-            )?);
-        }
-    }
+    let requirements = require(&mut plan, &root, &workspace, package, &manifest)?;
     plan.write(target.clone(), source.clone())?;
     plan.write(original_path(&root, &args.name), source)?;
     declare_module(&mut plan, package, &directory, rust_name)?;
-    let mut next = Vec::new();
-    for variable in &manifest.env {
-        if !env_file::add(&mut plan, &root, variable)? {
-            next.push(format!("Set {}. {}", variable.name, variable.help));
-        }
-    }
     let from = match &args.from {
         Some(from) => Some(registry_path(&root, from)?),
         None => None,
@@ -142,6 +120,11 @@ pub fn run(args: &Args) -> Result<Report> {
     )?;
 
     let module = rust_path(package, &directory, rust_name)?;
+    let mut next: Vec<_> = requirements
+        .unset
+        .iter()
+        .map(|variable| variable.step())
+        .collect();
     next.extend(manifest.next.iter().filter_map(|step| {
         let step = match &config.error {
             Some(error) => step.replace("{error}", error),
@@ -166,21 +149,70 @@ pub fn run(args: &Args) -> Result<Report> {
         },
         path,
         module: Some(module),
-        files: plan
-            .changes()
-            .map(|(path, is_new)| FileChange {
-                path: relative(&root, path),
-                action: if is_new { "create" } else { "edit" },
-            })
-            .collect(),
-        dependencies: added,
+        files: file_changes(&plan, &root),
+        dependencies: requirements.dependencies,
         next,
     })
 }
 
-/// Declares the module in the hoops directory, and that directory in the crate root if it is new.
+pub struct Requirements<'a> {
+    /// Crates and features that were missing.
+    pub dependencies: Vec<String>,
+    /// Variables the user has to set.
+    pub unset: Vec<&'a EnvVar>,
+}
+
+/// Plans the crates and environment variables a module needs, apart from those the project has.
+pub fn require<'a>(
+    plan: &mut Plan,
+    root: &Path,
+    workspace: &Workspace,
+    package: &Package,
+    manifest: &'a Manifest,
+) -> Result<Requirements<'a>> {
+    let tables = [
+        (&manifest.dependencies, false),
+        (&manifest.dev_dependencies, true),
+    ];
+    dependencies::check_versions(package, tables.iter().flat_map(|(wanted, _)| *wanted))?;
+    let mut dependencies = Vec::new();
+    for (wanted, dev) in tables {
+        for (name, wanted) in wanted {
+            dependencies.extend(dependencies::require(
+                plan, workspace, package, name, wanted, dev,
+            )?);
+        }
+    }
+    let mut unset = Vec::new();
+    for variable in &manifest.env {
+        if !env_file::add(plan, root, variable)? {
+            unset.push(variable);
+        }
+    }
+    Ok(Requirements {
+        dependencies,
+        unset,
+    })
+}
+
+pub fn file_changes(plan: &Plan, root: &Path) -> Vec<FileChange> {
+    plan.changes()
+        .map(|(path, is_new)| FileChange {
+            path: relative(root, path),
+            action: if is_new { "create" } else { "edit" },
+        })
+        .collect()
+}
+
+/// Declares the module in its directory, and that directory in the crate root if it is new.
 fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &str) -> Result<()> {
-    let candidates = [directory.join("mod.rs"), directory.with_extension("rs")];
+    let root_file = package.root_file()?;
+    let visibility = if package.is_library() { "pub " } else { "" };
+    let candidates = if directory == package.source_directory()? {
+        vec![root_file.to_owned()]
+    } else {
+        vec![directory.join("mod.rs"), directory.with_extension("rs")]
+    };
     let existing = candidates.iter().find(|path| path.is_file());
     let file = existing.unwrap_or(&candidates[0]);
     let source = plan.read(file)?.unwrap_or_default();
@@ -190,15 +222,16 @@ fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &s
             format!("{} already declares `mod {name}`", file.display()),
         ));
     }
-    plan.write(
-        file.clone(),
-        declare::insert(&source, &format!("pub mod {name};"))?,
-    )?;
+    let declaration = if file == root_file {
+        format!("{visibility}mod {name};")
+    } else {
+        format!("pub mod {name};")
+    };
+    plan.write(file.clone(), declare::insert(&source, &declaration)?)?;
     if existing.is_some() {
         return Ok(());
     }
 
-    let root_file = package.root_file()?;
     let parent = directory
         .file_name()
         .and_then(|name| name.to_str())
@@ -212,7 +245,6 @@ fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &s
         })?;
     let source = plan.read(root_file)?.unwrap_or_default();
     if !declare::declares(&source, parent)? {
-        let visibility = if package.is_library() { "pub " } else { "" };
         let declaration = format!("{visibility}mod {parent};");
         plan.write(
             root_file.to_owned(),
@@ -246,6 +278,8 @@ fn registry_path(root: &Path, from: &Path) -> Result<String> {
 fn relative(root: &Path, path: &Path) -> String {
     slashes(path.strip_prefix(root).unwrap_or(path))
 }
+
+impl Outcome for Report {}
 
 impl Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

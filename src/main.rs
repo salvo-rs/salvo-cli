@@ -32,6 +32,8 @@ enum SubCommand {
     Add(modules::add::Args),
     /// Show how installed modules differ from their originals and from the registry
     Diff(modules::diff::Args),
+    /// Merge new registry versions into installed modules, keeping local changes
+    Update(modules::update::Args),
 }
 #[derive(Parser, Debug, Clone)]
 pub struct NewCmd {
@@ -58,6 +60,7 @@ fn main() -> ExitCode {
         SubCommand::Init(args) => modules::report(args.json, modules::init::run(&args)),
         SubCommand::Add(args) => modules::report(args.json, modules::add::run(&args)),
         SubCommand::Diff(args) => modules::report(args.json, modules::diff::run(&args)),
+        SubCommand::Update(args) => modules::report(args.json, modules::update::run(&args)),
     }
 }
 

@@ -1,0 +1,21 @@
+kind = "hoop"
+module = "rate_limit"
+next = [
+    "Add `.hoop({module}::per_minute(60))` to each router that needs a limit. Each call counts on its own.",
+    "Behind a reverse proxy, set TRUSTED_PROXIES to its addresses. Otherwise all clients share the proxy's limit.",
+    "Run `cargo test -p {crate} {name}`.",
+]
+
+[dependencies]
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.3, <3", features = ["rate-limiter"] }
+serde = { version = "1", supports = "^1", features = ["derive"] }
+tracing = { version = "0.1", supports = "^0.1" }
+
+[dev-dependencies]
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.3, <3", features = ["test"] }
+tokio = { version = "1", supports = "^1", features = ["macros", "rt"] }
+
+[[env]]
+name = "TRUSTED_PROXIES"
+help = "IP addresses of the reverse proxies in front of this server, separated by commas."
+optional = true

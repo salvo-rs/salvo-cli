@@ -3,9 +3,9 @@ use std::fmt::{self, Display};
 use anyhow::Result;
 use serde::Serialize;
 
-use super::Failure;
 use super::config::FILE;
 use super::detect::{Package, Workspace};
+use super::{Failure, Outcome};
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -114,6 +114,8 @@ impl Report {
         format!("# Settings for the `salvo` CLI. Commit this file and `.salvo/`.\n{document}")
     }
 }
+
+impl Outcome for Report {}
 
 impl Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

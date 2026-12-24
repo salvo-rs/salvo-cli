@@ -1,4 +1,4 @@
-//! `salvo init`, `salvo add` and `salvo diff`: modules whose source lives in the user's project.
+//! `salvo init`, `add`, `diff` and `update`: modules whose source lives in the user's project.
 //!
 //! Every command prints one result to stdout, as text or with `--json` as a single JSON document.
 
@@ -18,6 +18,7 @@ mod env_file;
 pub mod init;
 mod plan;
 mod registry;
+pub mod update;
 
 /// An expected failure with a stable code that scripts and agents can branch on.
 #[derive(Debug)]
@@ -52,15 +53,22 @@ impl Display for Failure {
 
 impl std::error::Error for Failure {}
 
-pub fn report<T: Serialize + Display>(json: bool, result: anyhow::Result<T>) -> ExitCode {
+/// What a command prints when it did its job.
+pub trait Outcome: Serialize + Display {
+    fn exit_code(&self) -> u8 {
+        0
+    }
+}
+
+pub fn report<T: Outcome>(json: bool, result: anyhow::Result<T>) -> ExitCode {
     let error = match result {
-        Ok(value) if json => {
-            println!("{:#}", json!(value));
-            return ExitCode::SUCCESS;
-        }
         Ok(value) => {
-            println!("{value}");
-            return ExitCode::SUCCESS;
+            if json {
+                println!("{:#}", json!(value));
+            } else {
+                println!("{value}");
+            }
+            return ExitCode::from(value.exit_code());
         }
         Err(error) => error,
     };

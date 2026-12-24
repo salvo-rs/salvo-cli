@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use super::Failure;
+use super::Outcome;
 use super::config::{Config, original_path};
 use super::registry::Module;
 
@@ -36,18 +36,8 @@ struct ModuleDiff {
 
 pub fn run(args: &Args) -> Result<Report> {
     let (root, config) = Config::find()?;
-    if let Some(name) = &args.name
-        && !config.modules.contains_key(name)
-    {
-        return Err(Failure::error(
-            "NOT_INSTALLED",
-            format!("`{name}` is not installed, add it with `salvo add {name}`"),
-        ));
-    }
     let modules = config
-        .modules
-        .iter()
-        .filter(|(name, _)| args.name.as_ref().is_none_or(|wanted| wanted == *name))
+        .selected(args.name.as_deref())?
         .map(|(name, installed)| {
             let original = read(&original_path(&root, name))?;
             let current = read(&root.join(&installed.path))?;
@@ -73,6 +63,8 @@ fn patch(before: &str, after: &str) -> Option<String> {
     let (before, after) = (before.replace("\r\n", "\n"), after.replace("\r\n", "\n"));
     (before != after).then(|| diffy::create_patch(&before, &after).to_string())
 }
+
+impl Outcome for Report {}
 
 impl Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

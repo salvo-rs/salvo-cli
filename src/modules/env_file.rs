@@ -8,13 +8,17 @@ use anyhow::Result;
 use super::plan::Plan;
 use super::registry::EnvVar;
 
-/// Returns `true` when `.env` already had the variable or now gets it.
+/// Returns `true` when nothing is left to do: the variable is optional, already in `.env`, or was
+/// generated.
 pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     let example = root.join(".env.example");
     if let Some(text) = plan.read(&example)?
         && !has(&text, &variable.name)
     {
         plan.write(example, append(text, variable, ""))?;
+    }
+    if variable.optional {
+        return Ok(true);
     }
 
     let env = root.join(".env");
@@ -24,7 +28,7 @@ pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     if has(&text, &variable.name) {
         return Ok(true);
     }
-    if !variable.secret || !is_private(root) {
+    if !variable.generate || !is_private(root) {
         return Ok(false);
     }
     let text = append(text, variable, &random_hex()?);

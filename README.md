@@ -95,24 +95,34 @@ salvo init                       # once: detects your crate, hoops directory and
 salvo add jwt-auth --dry-run     # shows every file that would change
 salvo add jwt-auth               # adds the source, crates, environment variables and `mod` lines
 salvo diff                       # what you changed, and what is new in the registry since you added it
+salvo update                     # merges what is new into your copy, keeping your changes
 ```
 
 | Module | What it does |
 | :-- | :-- |
 | `jwt-auth` | Signed bearer tokens: `issue`, a hoop that reads the caller, and a hoop that requires a login |
+| `rate-limit` | Requests per client and minute, with `Retry-After`. Sees the real client behind a trusted proxy |
+| `s3` | Files in S3 or compatible storage: put, get, delete, and signed URLs for uploads and downloads from a browser |
+
+There is no module for request ids and access logs, because Salvo has both: enable the `request-id` and `logging`
+features and add `.hoop(RequestId::new()).hoop(Logger::new())`.
 
 `salvo add` ends with the steps only you can do, such as choosing which routes need a login. It never overwrites a
 file it did not create: if the name is taken, pick another with `--as`. When something does not fit, such as an
 unsupported Salvo version, it reports why and changes nothing.
 
-Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` can tell
-your changes from new ones.
+When you and the registry changed the same lines, `salvo update` leaves conflict markers in the file, as `git merge`
+does.
+
+Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` and
+`salvo update` can tell your changes from new ones.
 
 ### For scripts and AI agents
 
-These three commands never prompt. With `--json` they print a single JSON document to stdout, including for errors:
+These commands never prompt. With `--json` they print a single JSON document to stdout, including for errors:
 `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
-(explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way.
+(explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way, `5` updated, with conflicts to
+resolve.
 
 ### Your own registry
 
