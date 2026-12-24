@@ -6,6 +6,7 @@ use salvo::http::{ParseError, StatusCode};
 use salvo::oapi::{Components, Content, Operation};
 use salvo::prelude::*;
 use serde::Serialize;
+use sqlx::postgres::PgDatabaseError;
 
 #[derive(Debug)]
 pub enum QueryError {
@@ -85,8 +86,28 @@ fn database_answer(error: &sqlx::Error) -> (StatusCode, &'static str, String) {
             "INVALID_VALUE",
             "a value is missing or not allowed".into(),
         ),
+        // A deadlock with another request, or a transaction that can not be serialized. Nothing has happened.
+        Some("40P01" | "40001") => (
+            StatusCode::CONFLICT,
+            "TRY_AGAIN",
+            "someone else changed this at the same time, try again".into(),
+        ),
+        // A list has the same key twice, for `on conflict do update` or `merge`. Other mistakes with this
+        // code are in the SQL.
+        Some("21000") if is_twice_in_list(error) => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_VALUE",
+            "the list has the same thing twice".into(),
+        ),
         _ => internal_error(),
     }
+}
+
+fn is_twice_in_list(error: &sqlx::Error) -> bool {
+    let error = error.as_database_error();
+    let error = error.and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
+    let routine = error.and_then(PgDatabaseError::routine);
+    routine.is_some_and(|name| name.starts_with("ExecOnConflict") || name.starts_with("ExecMerge"))
 }
 
 fn internal_error() -> (StatusCode, &'static str, String) {
@@ -136,7 +157,10 @@ impl EndpointOutRegister for QueryError {
             ("400", "The request is not valid"),
             ("401", "Not logged in"),
             ("404", "Not found"),
-            ("409", "Conflicts with what is already there"),
+            (
+                "409",
+                "Conflicts with what is already there, or with another request",
+            ),
             ("413", "The request body is too large"),
             ("500", "Something went wrong on the server"),
         ] {

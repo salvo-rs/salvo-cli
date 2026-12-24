@@ -667,6 +667,14 @@ fn every_wrong_query_is_explained_at_once() {
             "returns = 'one'\nsql = 'select id from users where :x is null'",
             "Add a cast to `:x`",
         ),
+        (
+            "sql = 'delete from users where id in (select u.id from :users u)'",
+            "write the type: `:name::uuid`, or `p.name::uuid`",
+        ),
+        (
+            "sql = 'insert into teams (id, name) select s.id, s.name from (select t.id, t.name from :teams t) s'",
+            "but expression is of type text",
+        ),
         ("sql = 'select id from users'", "set `returns`"),
         (
             "returns = 'one'\nsql = 'delete from users'",
@@ -721,6 +729,58 @@ fn every_wrong_query_is_explained_at_once() {
             "route = 'POST /7'\nreturns = 'one'\nsql = 'merge into teams t using users u on t.id = u.team_id \
              when matched then update set name = :name returning t.*'",
             "Instead of `*`, choose from: id, name",
+        ),
+        (
+            "returns = 'count'\nsql = 'delete from users returning id'",
+            "Remove `returning`",
+        ),
+        (
+            "route = 'GET /8'\nreturns = 'many'\nsql = 'select id, array(select id, lower(email) as mail from users) as people from teams'",
+            "returns `email` as `people`, but `email` is private",
+        ),
+        (
+            "route = 'GET /9'\nreturns = 'many'\nsql = 'select u.email as \"author.email\" from users u'",
+            "returns `email` as `author.email`",
+        ),
+        (
+            "returns = 'one'\nsql = 'select id, id as \"id.x\" from users'",
+            "two columns are called `id`",
+        ),
+        (
+            "returns = 'one'\nsql = 'with x as (select array(select id, name from users) as y) select y from x'",
+            "has to be a column of the result itself",
+        ),
+        (
+            "returns = 'one'\nsql = 'select array(select id, id from users) as x'",
+            "two columns are called `id`",
+        ),
+        (
+            "returns = 'one'\nsql = \"select array(select id, 'x'::bytea as raw from users) as x\"",
+            "`raw` is bytea",
+        ),
+        (
+            "returns = 'one'\nsql = 'select array(select id, size from orders) as x'",
+            "column `size` has the type INT4RANGE",
+        ),
+        (
+            "route = 'POST /10'\nparams.teams.id = 'uuidv7'\nsql = 'insert into teams (id) select t.id from :teams t'",
+            "the client would send nothing in `:teams`",
+        ),
+        (
+            "route = 'POST /11'\nparams.teams.name = 'uuidv7'\nsql = 'insert into teams (name) select t.name from :teams t'",
+            "`name` is not a uuid",
+        ),
+        (
+            "sql = 'insert into users (id, name) select u.id, u.label from users x, :users u where u.x is null'",
+            "Add a cast to `u.x`, e.g. `u.x::text`",
+        ),
+        (
+            "sql = 'delete from orders using :list l where size = l.size'",
+            "`l.size` has the type INT4RANGE",
+        ),
+        (
+            "sql = \"\"\"\nupdate teams\nset label = t.name\nfrom :list t\"\"\"",
+            "in `set label = t.name`",
         ),
     ];
     let file: String = cases
@@ -857,6 +917,48 @@ fn explains_what_it_needs_before_it_starts() {
     assert!(message.contains("queries/c.toml [x]: use `:name`"));
     assert!(message.contains("queries/a.toml [x] would answer GET /a/new first"));
 
+    // What is wrong with a list, without a look at the database.
+    let cases = [
+        (
+            "route = 'GET /1'\nsql = 'delete from a using :list l where l.id = a.id'",
+            "needs a JSON body",
+        ),
+        (
+            "route = 'POST /2'\nsql = 'insert into a (user_id) select l.user_id from :list l'",
+            "in the list `:list` the client would choose it. Write `:user_id` instead",
+        ),
+        (
+            "route = 'POST /3'\nparams.list.x = 'login'\nsql = 'insert into a (x) select l.x from :list l'",
+            "the same for every object",
+        ),
+        (
+            "route = 'POST /4'\nparams.list = 'uuidv7'\nsql = 'insert into a (x) select l.x from :list l'",
+            "`params.list.id = \"uuidv7\"`",
+        ),
+        (
+            "route = 'POST /5'\nparams.list.y = 'uuidv7'\nsql = 'insert into a (x) select l.x from :list l'",
+            "has no list `:list` with a field `y`",
+        ),
+        (
+            "route = 'POST /6'\nparams.list.x = 7\nsql = 'insert into a (x) select l.x from :list l'",
+            "expected text like",
+        ),
+        (
+            "route = 'POST /{list}'\nsql = 'insert into a (x) select l.x from :list l'",
+            "cannot be in the path",
+        ),
+        ("sql = 'insert into a select * from :list'", "an alias"),
+    ];
+    for (query, expected) in cases {
+        let root = demo(&[("queries/a.toml", &format!("[x]\n{query}\n"))]);
+        let (name, message) = code(&root, &["generate"]);
+        assert_eq!(name, "INVALID_QUERY");
+        assert!(
+            message.contains(expected),
+            "expected {expected} in {message}"
+        );
+    }
+
     let query =
         "[x]\nroute = 'GET /{user_id}'\nreturns = 'one'\nsql = 'select :user_id::int as x'\n";
     let root = demo(&[("queries/a.toml", query)]);
@@ -888,4 +990,494 @@ fn explains_what_it_needs_before_it_starts() {
     let (name, message) = code(&root, &["generate"]);
     assert_eq!(name, "DATABASE_UNAVAILABLE");
     assert!(!message.contains("hidden"), "{message}");
+}
+
+/// The queries that `salvo generate --examples` prints, tried with the requests in their comments.
+const EXAMPLE_TESTS: &str = r##"use salvo::prelude::*;
+use salvo::test::{ResponseExt, TestClient};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+const ANN: &str = "019b0000-0000-7000-8000-000000000001";
+const BOB: &str = "019b0000-0000-7000-8000-000000000002";
+
+struct Api(Service, PgPool);
+
+impl Api {
+    async fn send(&self, method: &str, path: &str, user: &str, body: Value) -> (u16, Value) {
+        let url = format!("http://127.0.0.1{path}");
+        let request = match method {
+            "GET" => TestClient::get(url),
+            "PATCH" => TestClient::patch(url).json(&body),
+            "PUT" => TestClient::put(url).json(&body),
+            _ => TestClient::post(url).json(&body),
+        };
+        let mut res = request.add_header("x-user", user, true).send(&self.0).await;
+        let text = res.take_string().await.unwrap_or_default();
+        let status = res.status_code.unwrap().as_u16();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn posts(&self) -> Value {
+        let (status, posts) = self.send("GET", "/posts", ANN, Value::Null).await;
+        assert_eq!(status, 200, "{posts}");
+        posts
+    }
+
+    async fn number(&self, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.1).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_examples_do_what_they_say() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    let api = Api(Service::new(crate::app(pool.clone())), pool.clone());
+    for (id, name) in [(ANN, "Ann"), (BOB, "Bob")] {
+        sqlx::query("insert into users values ($1::uuid, $2)").bind(id).bind(name).execute(&pool).await.unwrap();
+    }
+
+    // Create many. The ids come from the server, whatever the client says, and keep the order of the list.
+    let list = json!({"posts": [
+        {"id": ANN, "title": "One", "body": "b", "tags": ["a", "b,\"c\""]},
+        {"title": "Two", "tags": []},
+    ]});
+    let (status, made) = api.send("POST", "/posts/batch", ANN, list.clone()).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!((&made[0]["title"], &made[1]["title"]), (&json!("One"), &json!("Two")));
+    let (one, two) = (made[0]["id"].as_str().unwrap(), made[1]["id"].as_str().unwrap());
+    assert!(one != ANN && one < two);
+    assert_eq!(api.number("select count(*) from posts where tags = '{a,\"b,\\\"c\\\"\"}'").await, 1);
+    let bobs = json!({"posts": [{"title": "Bob's", "tags": []}]});
+    let (_, bobs) = api.send("POST", "/posts/batch", BOB, bobs).await;
+    let bobs = bobs[0]["id"].as_str().unwrap();
+    // All or nothing, and an empty list is fine.
+    let broken = json!({"posts": [{"title": "Fine", "tags": []}, {"title": null, "tags": []}]});
+    assert_eq!(api.send("POST", "/posts/batch", ANN, broken).await.0, 400);
+    assert_eq!(api.send("POST", "/posts/batch", ANN, json!({"posts": []})).await, (200, json!([])));
+    assert_eq!(api.send("POST", "/posts/batch", ANN, json!({})).await.0, 400);
+    assert_eq!(api.send("POST", "/posts/batch", "", list).await.0, 401);
+    assert_eq!(api.number("select count(*) from posts").await, 3);
+
+    // More than Salvo's usual 64 KiB, but not without a limit.
+    let many = |count: usize| {
+        let posts: Vec<_> = (0..count).map(|_| json!({"title": "x".repeat(1000), "tags": []})).collect();
+        json!({"posts": posts})
+    };
+    assert_eq!(api.send("POST", "/posts/batch", BOB, many(900)).await.0, 200);
+    assert_eq!(api.send("POST", "/posts/batch", BOB, many(1100)).await.0, 413);
+    sqlx::query("delete from posts where length(title) = 1000").execute(&pool).await.unwrap();
+
+    // Change many, each in its own way, and only one's own.
+    let changes = json!({"posts": [{"id": one, "body": null}, {"id": two, "title": "2"}, {"id": bobs, "title": "Mine"}]});
+    assert_eq!(api.send("PATCH", "/posts/batch", ANN, changes).await, (200, json!({"count": 2})));
+    let now = "select count(*) from posts where (title, body is null) in (('One', true), ('2', true), ('Bob''s', true))";
+    assert_eq!(api.number(now).await, 3);
+    let tag = json!({"ids": [one, two, bobs], "tag": "news"});
+    assert_eq!(api.send("POST", "/posts/tag", ANN, tag.clone()).await, (200, json!({"count": 2})));
+    assert_eq!(api.send("POST", "/posts/tag", ANN, tag).await, (200, json!({"count": 0})));
+
+    // Many at the same time, in any order.
+    let made: Vec<_> = (0..300).map(|n| json!({"title": format!("Crowd {n}"), "tags": []})).collect();
+    let (_, made) = api.send("POST", "/posts/batch", ANN, json!({"posts": made})).await;
+    let crowd: Vec<_> = made.as_array().unwrap().iter().map(|post| json!({"id": post["id"], "title": "Crowd"})).collect();
+    let keys: Vec<_> = (0..300).map(|n| json!({"key": format!("crowd {n}"), "value": "1"})).collect();
+    let requests = (0..24).map(|n| {
+        let mix = |list: &[Value]| {
+            let mut list = list.to_vec();
+            list.rotate_left(n * 12);
+            if n % 2 == 0 {
+                list.reverse();
+            }
+            list
+        };
+        let (method, path, list) = [
+            ("PATCH", "/posts/batch", json!({"posts": mix(&crowd)})),
+            ("PUT", "/posts/batch", json!({"posts": mix(&crowd)})),
+            ("PUT", "/settings", json!({"settings": mix(&keys)})),
+        ][n % 3].clone();
+        let api = &api;
+        async move { api.send(method, path, ANN, list).await.0 }
+    });
+    let answers = futures_util::future::join_all(requests).await;
+    assert!(answers.iter().all(|status| [200, 204].contains(status)), "{answers:?}");
+    sqlx::query("delete from posts where title = 'Crowd'").execute(&pool).await.unwrap();
+    sqlx::query("delete from settings").execute(&pool).await.unwrap();
+
+    // A deadlock with something else: nothing happens, and the client may try again.
+    let mut other = pool.begin().await.unwrap();
+    let touch = "update posts set tags = tags where id = $1::uuid";
+    sqlx::query(touch).bind(two).execute(&mut *other).await.unwrap();
+    let both = json!({"posts": [{"id": one, "title": "?"}, {"id": two, "title": "?"}]});
+    let (answer, ()) = tokio::join!(api.send("PATCH", "/posts/batch", ANN, both), async {
+        let waiting = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+        while api.number(waiting).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query(touch).bind(one).execute(&mut *other).await.unwrap();
+    });
+    other.rollback().await.unwrap();
+    assert_eq!((answer.0, &answer.1["error"]["code"]), (409, &json!("TRY_AGAIN")));
+    assert_eq!(api.number("select count(*) from posts where title = '?'").await, 0);
+
+    // Save by a key that the client knows.
+    let settings = json!({"settings": [{"key": "theme", "value": "dark"}, {"key": "language", "value": "en"}]});
+    assert_eq!(api.send("PUT", "/settings", ANN, settings).await.0, 204);
+    let settings = json!({"settings": [{"key": "theme", "value": "light"}]});
+    assert_eq!(api.send("PUT", "/settings", ANN, settings).await.0, 204);
+    assert_eq!(api.number("select count(*) from settings where value in ('light', 'en')").await, 2);
+    let twice = json!({"settings": [{"key": "x", "value": "1"}, {"key": "x", "value": "2"}]});
+    let (status, error) = api.send("PUT", "/settings", ANN, twice).await;
+    assert_eq!((status, &error["error"]["code"]), (400, &json!("INVALID_VALUE")));
+    assert_eq!(api.send("PUT", "/settings", ANN, json!({"settings": []})).await.0, 204);
+
+    // Save with an id if there is one.
+    let save = json!({"posts": [{"title": "Three"}, {"id": two, "title": "Two"}, {"id": bobs, "title": "Mine"}, {"id": ANN, "title": "?"}]});
+    let (status, saved) = api.send("PUT", "/posts/batch", ANN, save).await;
+    assert_eq!((status, saved.as_array().unwrap().len()), (200, 2), "{saved}");
+    let mut titles: Vec<_> = saved.as_array().unwrap().iter().map(|post| post["title"].as_str().unwrap()).collect();
+    titles.sort();
+    assert_eq!(titles, ["Three", "Two"]);
+    let twice = json!({"posts": [{"id": two, "title": "a"}, {"id": two, "title": "b"}]});
+    assert_eq!(api.send("PUT", "/posts/batch", ANN, twice).await.0, 400);
+
+    // A row and its children in one request.
+    let post = json!({"title": "Four", "comments": [{"body": "First!"}, {"body": "Second"}]});
+    let (status, four) = api.send("POST", "/posts", ANN, post).await;
+    assert_eq!((status, &four["comments"]), (200, &json!(2)), "{four}");
+    let four = four["id"].as_str().unwrap();
+    let empty = json!({"title": "Five", "comments": []});
+    assert_eq!(api.send("POST", "/posts", ANN, empty).await.1["comments"], 0);
+
+    // Read them back: objects, lists in rows, and a comment whose writer is gone.
+    sqlx::query("update comments set user_id = null where body = 'First!'").execute(&pool).await.unwrap();
+    let posts = api.posts().await;
+    let find = |posts: &Value, id: &str| posts.as_array().unwrap().iter().find(|post| post["id"] == id).unwrap().clone();
+    let post = find(&posts, four);
+    assert_eq!(post["author"], json!({"id": ANN, "name": "Ann"}));
+    let comments = post["comments"].as_array().unwrap();
+    assert_eq!((&comments[0]["body"], &comments[0]["writer"]), (&json!("First!"), &Value::Null));
+    assert_eq!(comments[1]["writer"], json!({"id": ANN, "name": "Ann"}));
+    assert_eq!(find(&posts, one)["comments"], json!([]));
+    assert_eq!(posts[0]["title"], "Five");
+
+    // Replace the children: one stays, one is new, one is gone.
+    let second = comments[1]["id"].as_str().unwrap();
+    let path = format!("/posts/{four}/comments");
+    let next = json!({"comments": [{"id": second, "body": "Changed"}, {"body": "Third"}]});
+    assert_eq!(api.send("PUT", &path, BOB, next.clone()).await.0, 204);
+    assert_eq!(find(&api.posts().await, four), post);
+    assert_eq!(api.send("PUT", &path, ANN, next).await.0, 204);
+    let comments = find(&api.posts().await, four)["comments"].clone();
+    assert_eq!((&comments[0]["id"], &comments[0]["body"]), (&json!(second), &json!("Changed")));
+    assert_eq!((&comments[1]["body"], comments.as_array().unwrap().len()), (&json!("Third"), 2));
+    // The id of a comment on another post changes nothing.
+    let stolen = json!({"comments": [{"id": second, "body": "Stolen"}]});
+    assert_eq!(api.send("PUT", &format!("/posts/{one}/comments"), ANN, stolen).await.0, 204);
+    assert_eq!(find(&api.posts().await, four)["comments"], comments);
+
+    // The author of a post decides about the comments on it.
+    let ids = json!({"ids": [second]});
+    assert_eq!(api.send("POST", "/comments/delete", BOB, ids.clone()).await, (200, json!([])));
+    assert_eq!(api.send("POST", "/comments/delete", ANN, ids).await, (200, json!([{"id": second}])));
+
+    // Delete many, with what belongs to them, and only one's own.
+    let ids = json!({"ids": [one, two, four, bobs]});
+    assert_eq!(api.send("POST", "/posts/delete", ANN, ids).await, (200, json!({"count": 3})));
+    assert_eq!(api.number("select count(*) from comments").await, 0);
+    assert_eq!(api.number("select count(*) from posts where user_id::text like '%2'").await, 1);
+    assert_eq!(api.send("POST", "/posts/delete", ANN, json!({"ids": []})).await, (200, json!({"count": 0})));
+}
+
+#[tokio::test]
+async fn the_docs_show_objects_and_lists() {
+    let pool = PgPool::connect_lazy("postgres://localhost").unwrap();
+    let (doc, problems) = OpenApi::new("Demo", "1.0.0").merge_router_with_diagnostics(&crate::app(pool), "/");
+    assert!(problems.is_empty(), "{problems:?}");
+    let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let list = |name: &str| json!({"type": "array", "items": {"$ref": format!("#/components/schemas/{name}")}});
+    assert_eq!(schemas["Post"]["properties"]["comments"], list("PostComment"));
+    assert_eq!(schemas["Post"]["properties"]["author"]["$ref"], "#/components/schemas/PostAuthor");
+    assert_eq!(schemas["Post"]["required"], json!(["id", "title", "author", "comments"]));
+    assert_eq!(schemas["PostComment"]["required"], json!(["id", "body"]));
+    assert_eq!(schemas["CreatePostsBody"]["properties"], json!({"posts": list("CreatePostsBodyPost")}));
+    assert_eq!(schemas["CreatePostsBodyPost"]["required"], json!(["title", "tags"]));
+    assert_eq!(schemas["CreatePostsBodyPost"]["properties"].get("id"), None);
+    assert_eq!(schemas["Count"]["required"], json!(["count"]));
+}
+"##;
+
+#[test]
+#[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
+fn the_examples_work() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_salvo"))
+        .args(["generate", "--examples"])
+        .output()
+        .unwrap();
+    let examples = String::from_utf8(output.stdout).unwrap();
+    // The tables are in the comment at the top.
+    let tables = examples.lines().take_while(|line| line.starts_with('#'));
+    let tables = tables.filter_map(|line| line.strip_prefix("#   "));
+    let tables: Vec<_> = tables.collect();
+    let database = Database::new("examples", &tables.join("\n"));
+    let url = database.url();
+    let root = demo(&[("queries/examples.toml", &examples)]);
+    let settings = read(&root, "salvo.toml").replace("\"users.email\"", "");
+    write(root.path(), "salvo.toml", &settings);
+
+    succeed(&root, &["generate", "--database-url", &url]);
+    cargo(&root, &["check"], &url);
+    let manifest = read(&root, "Cargo.toml");
+    let dev = "[dev-dependencies]\nserde_json = \"1\"\nfutures-util = \"0.3\"\n";
+    write(
+        root.path(),
+        "Cargo.toml",
+        &manifest.replace("[dev-dependencies]\n", dev),
+    );
+    write(root.path(), "src/tests.rs", EXAMPLE_TESTS);
+    cargo(&root, &["test", "the_"], &url);
+}
+
+const TEAMS: &str = r#"
+[teams]
+route = "GET /teams"
+returns = "many"
+sql = '''
+select t.id, t.name, count(*) over () as "page.total", t.name as "page.first",
+  array(
+    select u.id, u.name, u.bio, u.role, array(
+      select o.id, o.amount, o.note, o.due, o.at, o.roles, o."type", o.nick, o.created_at,
+        array(select o.amount union all select null where false) as amounts
+      from orders o where o.user_id = u.id order by o.id
+    ) as orders
+    from users u where u.team_id = t.id order by u.name
+  ) as members
+from teams t order by t.name
+'''
+
+[with_team]
+route = "GET /users/with-team"
+returns = "many"
+row = "Member"
+sql = '''
+select u.name, t.id as "team.id", t.name as "team.name", b.id as "boss.id", c.name as "boss.team.name"
+from users u left join teams t on t.id = u.team_id
+left join users b on b.name = 'Boss' and b.id <> u.id left join teams c on c.id = b.team_id
+order by u.name
+'''
+
+[add_orders]
+route = "POST /orders/batch"
+returns = "many"
+sql = '''
+insert into orders (user_id, amount, note, due, at, roles, "type", nick)
+select :user_id, o.amount, o.note?, o.due?, o.at?, o.roles, o.type, o.nick? from :orders o
+returning id
+'''
+
+[edit_orders]
+route = "PATCH /orders/batch"
+returns = "count"
+sql = '''
+update orders t set
+  amount = coalesce(o.amount?, t.amount),
+  note = case when o.note.sent then o.note else t.note end,
+  due = case when o.due.sent then o.due else t.due end,
+  roles = case when o.roles.sent then coalesce(o.roles, '{}'::user_role[]) else t.roles end
+from :orders o where o.id = t.id and t.user_id = :user_id
+'''
+
+[set_roles]
+route = "PUT /teams/{id}/roles"
+params.changes.id = "client"
+sql = "update users u set role = c.role from :changes c where u.id = c.id and u.team_id = :id"
+
+# Without a route the private column is there for Rust and not in the JSON.
+[contacts]
+returns = "many"
+sql = '''
+select t.id, array(select u.id, u.email from users u where u.team_id = t.id) as people,
+  min(m.email) as "first.email", min(m.name) as "first.name"
+from teams t join users m on m.team_id = t.id group by t.id
+'''
+
+# Names that the generator uses inside, too.
+[points]
+returns = "many"
+sql = '''
+with a1 as (select 1 as x, 2 as c1)
+select x, a1.c1, array(select l.x, l.c1, l.a1::text[], a1.x as v from :points l) as c2 from a1
+'''
+
+[echo]
+returns = "many"
+sql = '''
+select r.a::bool as a, r.b::int2 as b, r.c::float8 as c, r.d::real as d, r.e::timestamptz as e, r.f::timestamp as f,
+  r.g::json as g, r.h::char(3) as h, r.j?::user_role as j, r.k::bytea as k, r.l::varchar(9) as l,
+  r.m::name as m, r.n::jsonb[] as n, r.o::int8 as o, r.p::numeric[] as p, r.q?::timestamptz[] as q, r.user::text as user,
+  r.type?::jsonb as "type", r."Up"::int as "Up", r.k2?::bytea as k2, r.r::user_role[] as r
+from :rows r
+'''
+"#;
+
+const TEAM_TESTS: &str = r##"use salvo::prelude::*;
+use salvo::test::{ResponseExt, TestClient};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use crate::queries::UserRole;
+use crate::queries::teams::{self, EchoRow};
+
+const ANN: &str = "019b0000-0000-7000-8000-000000000001";
+const BOSS: &str = "019b0000-0000-7000-8000-000000000002";
+const RED: &str = "019b0000-0000-7000-8000-00000000000a";
+
+async fn send(service: &Service, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let url = format!("http://127.0.0.1{path}");
+    let request = match method {
+        "GET" => TestClient::get(url),
+        "PATCH" => TestClient::patch(url).json(&body),
+        "PUT" => TestClient::put(url).json(&body),
+        _ => TestClient::post(url).json(&body),
+    };
+    let mut res = request.add_header("x-user", ANN, true).send(service).await;
+    let text = res.take_string().await.unwrap_or_default();
+    (res.status_code.unwrap().as_u16(), serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn lists_and_objects_keep_every_type() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    let service = Service::new(crate::app(pool.clone()));
+    let people = format!(
+        "insert into teams values ('{RED}', 'Red'), (uuidv7(), 'Blue');
+         insert into users (id, email, name, team_id) values
+         ('{ANN}', 'ann@x', 'Ann', '{RED}'), ('{BOSS}', 'boss@x', 'Boss', null)"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(people)).execute(&pool).await.unwrap();
+
+    let order = json!({
+        "amount": "12345678.90", "note": {"a": [1, null]}, "due": "2026-02-28", "at": "09:30:00",
+        "roles": ["admin", "read-only"], "type": "it's \"new\"", "nick": "Nick",
+    });
+    let small = json!({"amount": 1.5, "roles": [], "type": "t"});
+    let (status, ids) = send(&service, "POST", "/orders/batch", json!({"orders": [order, small]})).await;
+    assert_eq!(status, 200, "{ids}");
+
+    let (status, teams) = send(&service, "GET", "/teams", Value::Null).await;
+    assert_eq!(status, 200, "{teams}");
+    assert_eq!((&teams[0]["name"], &teams[0]["members"]), (&json!("Blue"), &json!([])));
+    assert_eq!(teams[1]["page"], json!({"total": 2, "first": "Red"}));
+    let ann = &teams[1]["members"][0];
+    assert_eq!((&ann["name"], &ann["bio"], &ann["role"]), (&json!("Ann"), &Value::Null, &json!("member")));
+    let orders = &ann["orders"];
+    for (key, value) in order.as_object().unwrap() {
+        assert_eq!(orders[0][key], *value, "{key}");
+    }
+    assert_eq!(orders[0]["amounts"], json!(["12345678.90"]));
+    assert_eq!((&orders[1]["amount"], &orders[1]["roles"], &orders[1]["due"]), (&json!("1.50"), &json!([]), &Value::Null));
+    assert!(orders[0]["created_at"].as_str().unwrap().ends_with('Z'), "{orders}");
+
+    // Null clears, and what is left out stays.
+    let changes = json!({"orders": [
+        {"id": ids[0]["id"], "note": null, "roles": null},
+        {"id": ids[1]["id"], "amount": 2, "due": "2026-03-01", "roles": ["member"]},
+    ]});
+    let (status, count) = send(&service, "PATCH", "/orders/batch", changes).await;
+    assert_eq!((status, count), (200, json!({"count": 2})));
+    let (_, teams) = send(&service, "GET", "/teams", Value::Null).await;
+    let orders = &teams[1]["members"][0]["orders"];
+    assert_eq!((&orders[0]["note"], &orders[0]["roles"], &orders[0]["due"]), (&Value::Null, &json!([]), &json!("2026-02-28")));
+    assert_eq!((&orders[1]["amount"], &orders[1]["roles"], &orders[1]["due"]), (&json!("2.00"), &json!(["member"]), &json!("2026-03-01")));
+
+    // An object is null when the join finds nothing. The one inside it depends on another table.
+    let (_, members) = send(&service, "GET", "/users/with-team", Value::Null).await;
+    let boss = json!({"id": BOSS, "team": null});
+    let ann = json!({"name": "Ann", "team": {"id": RED, "name": "Red"}, "boss": boss});
+    assert_eq!(members[0], ann, "{members}");
+    assert_eq!(members[1], json!({"name": "Boss", "team": null, "boss": null}));
+
+    let roles = json!({"changes": [{"id": ANN, "role": "admin"}, {"id": BOSS, "role": "admin"}]});
+    let path = format!("/teams/{RED}/roles");
+    assert_eq!(send(&service, "PUT", &path, roles).await.0, 204);
+    assert_eq!(send(&service, "PUT", &path, json!({"changes": []})).await.0, 204);
+    let wrong = json!({"changes": [{"id": ANN, "role": "king"}]});
+    assert_eq!(send(&service, "PUT", &path, wrong).await.0, 400);
+    let admins: i64 = sqlx::query_scalar("select count(*) from users where role = 'admin'").fetch_one(&pool).await.unwrap();
+    assert_eq!(admins, 1);
+
+    let point = teams::PointsPoint { x: "1".into(), c1: "2".into(), a1: vec!["3".into()] };
+    let points = teams::points(&pool, &[point]).await.unwrap();
+    let list = json!([{"x": "1", "c1": "2", "a1": ["3"], "v": 1}]);
+    assert_eq!(serde_json::to_value(&points).unwrap(), json!([{"x": 1, "c1": 2, "c2": list}]));
+
+    let contacts = teams::contacts(&pool).await.unwrap();
+    assert_eq!(contacts[0].people[0].email, "ann@x");
+    assert_eq!(contacts[0].first.email.as_deref(), Some("ann@x"));
+    let shown = serde_json::to_value(&contacts).unwrap();
+    assert_eq!(shown[0], json!({"id": RED, "first": {"name": "Ann"}}));
+}
+
+#[tokio::test]
+async fn an_echo_returns_what_it_got() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    let row = teams::EchoRowItem {
+        a: true,
+        b: -3,
+        c: 0.1,
+        d: 1.5,
+        e: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+        f: "2026-01-02T03:04:05".parse().unwrap(),
+        g: json!({"x": "ü"}),
+        h: "ab".into(),
+        j: Some(UserRole::ReadOnly),
+        k: vec![0, 255],
+        l: "long, \"text\" {}".into(),
+        m: "name".into(),
+        n: vec![json!({"a": null}), json!(2)],
+        o: i64::MAX,
+        p: vec!["12345678901234567890.123".parse().unwrap()],
+        q: Some(vec!["2026-01-02T03:04:05Z".parse().unwrap()]),
+        user: "u\n'\\".into(),
+        r#type: Some(json!([1])),
+        Up: 7,
+        k2: None,
+        r: vec![UserRole::Admin, UserRole::ReadOnly],
+    };
+    let mut other = row.clone();
+    (other.j, other.q, other.r#type, other.k2, other.p) = (None, None, None, Some(vec![1]), vec![]);
+    let found = teams::echo(&pool, &[row, other]).await.unwrap();
+    let first: &EchoRow = &found[0];
+    assert_eq!((first.a, first.b, first.c, first.d), (Some(true), Some(-3), Some(0.1), Some(1.5)));
+    assert_eq!(first.e.unwrap().to_rfc3339(), "2026-01-02T03:04:05.678901+00:00");
+    assert_eq!(first.f.unwrap().to_string(), "2026-01-02 03:04:05");
+    assert_eq!((&first.g, first.h.as_deref()), (&Some(json!({"x": "ü"})), Some("ab ")));
+    assert_eq!(first.j, Some(UserRole::ReadOnly));
+    assert_eq!((first.k.as_deref(), first.l.as_deref()), (Some(&[0, 255][..]), Some("long, \"te")));
+    assert_eq!((first.m.as_deref(), first.o), (Some("name"), Some(i64::MAX)));
+    assert_eq!(first.n, Some(vec![json!({"a": null}), json!(2)]));
+    assert_eq!(first.p.as_ref().unwrap()[0].to_string(), "12345678901234567890.123");
+    assert_eq!(first.q.as_ref().unwrap().len(), 1);
+    assert_eq!((first.user.as_deref(), &first.r#type, first.Up), (Some("u\n'\\"), &Some(json!([1])), Some(7)));
+    assert_eq!(first.r, Some(vec![UserRole::Admin, UserRole::ReadOnly]));
+    let second = &found[1];
+    assert_eq!((second.j, &second.q, &second.r#type, &second.k2), (None, &None, &None, &Some(vec![1])));
+    assert_eq!(second.p, Some(vec![]));
+}
+"##;
+
+#[test]
+#[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
+fn lists_and_objects_can_have_every_type() {
+    let database = Database::new("types", SCHEMA);
+    let url = database.url();
+    let root = demo(&[("queries/teams.toml", TEAMS)]);
+    succeed(&root, &["generate", "--database-url", &url]);
+    cargo(&root, &["check"], &url);
+    write(root.path(), "src/tests.rs", TEAM_TESTS);
+    cargo(&root, &["test"], &url);
 }

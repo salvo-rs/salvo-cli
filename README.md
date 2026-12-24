@@ -137,6 +137,76 @@ too. A query without a `route` only gets the function.
 
 Building the project needs no database.
 
+### Joins, lists and batches
+
+JSON has objects and lists, SQL has rows. Three ways to write a query connect them:
+
+| In the SQL | In the JSON |
+| --- | --- |
+| `u.name as "author.name"` | An object: `{"author": {"name": "Ann"}}`. After a left join without a match it is `null`. |
+| `array(select c.id, c.body from comments c where …) as comments` | A list of objects in the answer, `[]` without rows. |
+| `from :posts p`, with fields like `p.title` and `p.body?` | A list of objects in the request: `{"posts": [{"title": "One"}]}`. |
+
+A page of posts, each with its author and comments, is one query:
+
+```toml
+[list_posts]
+route = "GET /posts"
+returns = "many"
+sql = '''
+select p.id, p.title, u.id as "author.id", u.name as "author.name",
+  array(select c.id, c.body from comments c where c.post_id = p.id order by c.id) as comments
+from posts p join users u on u.id = p.user_id
+order by p.id desc limit 20
+'''
+```
+
+A list from the client is a table in the SQL, so the usual statements work on it: `insert … select`, `update … from`,
+`on conflict` and `merge`. For ids alone, use `id = any(:ids)`:
+
+```toml
+# {"posts": [{"title": "New"}, {"id": "…", "title": "Changed"}]}
+[save_posts]
+route = "PUT /posts/batch"
+returns = "many"
+sql = '''
+merge into posts t
+using (select s.id?::uuid, s.title from :posts s order by s.id) p on t.id = p.id and t.user_id = :user_id
+when matched then update set title = p.title
+when not matched and p.id is null then insert (user_id, title) values (:user_id, p.title)
+returning t.id, t.title
+'''
+
+# {"ids": ["…", "…"]}, answers {"count": 2}
+[delete_posts]
+route = "POST /posts/delete"
+returns = "count"
+sql = '''
+with own as (select id from posts where id = any(:ids) and user_id = :user_id),
+  children as (delete from comments where post_id in (select id from own))
+delete from posts where id in (select id from own)
+'''
+```
+
+The first one expects that the table has `default uuidv7()` for its ids (Postgres 18). `salvo generate --examples` prints
+these and more, ready to copy: change many rows at once, upsert, save a row together with its children, replace the
+children of a row, and delete rows because of what another table says.
+
+- Each query is a single statement. It goes to the database once, however long the list is, and either all of it happens
+  or nothing.
+- Rows that do not match, for example because they belong to someone else, are skipped without an error. The count or
+  the returned ids tell the client what happened.
+- Two requests that change the same rows in a different order can end in a deadlock. Nothing of one of them happens then,
+  and it answers 409 `TRY_AGAIN`. The examples avoid it by going through the list in order, as `order by s.id` does
+  above.
+- `p.body.sent` and `params.posts.id = "uuidv7"` work for each object in a list, and private columns stay private inside
+  objects and lists.
+- A request with a list of objects may have 1 MiB, others 64 KiB as usual in Salvo, which is enough for about 1,600 ids.
+  To change that, add Salvo's `SecureMaxSize` hoop.
+- `array(select …)` makes a list of objects only as a column of the result itself, not inside an expression.
+- Postgres finds out the type of every field from what is next to it. In the `select` of a subquery there is nothing, so
+  add a cast: `s.id?::uuid`.
+
 ### What clients can send and see
 
 A route takes and returns exactly what its SQL names. `returning id` returns only the id, and a parameter that is not

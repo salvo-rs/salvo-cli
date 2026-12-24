@@ -25,6 +25,51 @@ pub enum RustType {
     /// A type generated from `create type … as enum`.
     Enum(String),
     Vec(Box<Self>),
+    /// A struct that only exists for this query.
+    Struct(Struct),
+}
+
+/// An object in a row, or one of a list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Struct {
+    pub name: String,
+    pub fields: Vec<Field>,
+    /// The object is there if this field is not null.
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    /// The Rust name.
+    pub name: String,
+    /// What Postgres calls it. Empty for an object, which has columns inside, and for parameters.
+    pub column: String,
+    pub ty: RustType,
+    pub optional: bool,
+    /// Null and left out are two different things.
+    pub clearable: bool,
+    /// A private column, which is there for Rust code and not for clients.
+    pub hidden: bool,
+}
+
+impl Field {
+    pub fn owned(&self) -> String {
+        let ty = self.ty.owned(self.optional);
+        if self.clearable {
+            format!("Option<{ty}>")
+        } else {
+            ty
+        }
+    }
+
+    /// The type without `Vec` around it, or those of an object.
+    pub fn types(&self) -> Vec<&RustType> {
+        let item = self.ty.item();
+        match item {
+            RustType::Struct(object) => object.fields.iter().flat_map(Self::types).collect(),
+            _ => vec![item],
+        }
+    }
 }
 
 /// By the name of the Rust type.
@@ -84,7 +129,10 @@ impl RustType {
     }
 
     pub fn is_copy(&self) -> bool {
-        !matches!(self, Self::String | Self::Bytes | Self::Json | Self::Vec(_))
+        !matches!(
+            self,
+            Self::String | Self::Bytes | Self::Json | Self::Vec(_) | Self::Struct(_)
+        )
     }
 
     pub fn owned(&self, optional: bool) -> String {
@@ -104,7 +152,7 @@ impl RustType {
             Self::NaiveDate => "NaiveDate",
             Self::NaiveTime => "NaiveTime",
             Self::Decimal => "Decimal",
-            Self::Enum(name) => name,
+            Self::Enum(name) | Self::Struct(Struct { name, .. }) => name,
             Self::Vec(item) => &format!("Vec<{}>", item.owned(false)),
         };
         wrap(name, optional)
@@ -145,6 +193,14 @@ impl RustType {
             _ => self,
         }
     }
+
+    /// The fields of an object, or of those in a list.
+    pub fn fields(&self) -> &[Field] {
+        match self.item() {
+            Self::Struct(object) => &object.fields,
+            _ => &[],
+        }
+    }
 }
 
 fn wrap(name: &str, optional: bool) -> String {
@@ -174,9 +230,58 @@ pub fn pascal_case(name: &str) -> String {
         .collect()
 }
 
+/// `None` when not even `r#` makes it a name.
+pub fn rust_name(name: &str) -> Option<String> {
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    [name.to_owned(), format!("r#{name}")]
+        .into_iter()
+        .find(|name| syn::parse_str::<syn::Ident>(name).is_ok())
+}
+
+/// The struct for one of `comments` is a `Comment`.
+pub fn singular(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let cut = |length: usize| pascal_case(&name[..name.len() - length]);
+    let ends = |endings: &[&str]| endings.iter().any(|ending| lower.ends_with(ending));
+    if !name.is_ascii() || lower.len() < 3 {
+        pascal_case(name) + "Item"
+    } else if ends(&["ies"]) && lower.len() > 4 {
+        cut(3) + "y"
+    } else if ends(&["xes", "ches", "shes", "sses"]) {
+        cut(2)
+    } else if ends(&["s"]) && !ends(&["ss", "us", "is"]) {
+        cut(1)
+    } else {
+        pascal_case(name) + "Item"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_has_items() {
+        for (list, item) in [
+            ("comments", "Comment"),
+            ("order_lines", "OrderLine"),
+            ("categories", "Category"),
+            ("boxes", "Box"),
+            ("addresses", "Address"),
+            ("images", "Image"),
+            ("news", "New"),
+            ("status", "StatusItem"),
+            ("access", "AccessItem"),
+            ("children", "ChildrenItem"),
+            ("ties", "Tie"),
+            ("xs", "XsItem"),
+            ("s", "SItem"),
+        ] {
+            assert_eq!(singular(list), item, "{list}");
+        }
+    }
 
     #[test]
     fn names_follow_rust_conventions() {

@@ -42,6 +42,9 @@ pub struct Column {
     pub content: Content,
     /// Nobody wrote its name: it is in a table, and a `*` stands for it.
     pub from_wildcard: bool,
+    /// Comes straight from a table column that is `not null`. An outer join can still make it
+    /// null.
+    pub not_null: bool,
 }
 
 /// What the database has.
@@ -51,6 +54,28 @@ pub trait Catalog {
 
     /// Whether a column with this name is private in some table.
     fn is_private(&self, column: &str) -> bool;
+}
+
+/// What the columns of a query are called. `*` for a wildcard.
+pub fn column_names(statement: &Statement) -> Option<Vec<Option<String>>> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    let mut body = query.body.as_ref();
+    let select = loop {
+        match body {
+            SetExpr::Select(select) => break select,
+            SetExpr::Query(query) => body = &query.body,
+            SetExpr::SetOperation { left, .. } => body = left,
+            _ => return None,
+        }
+    };
+    let names = select.projection.iter().map(|item| match item {
+        SelectItem::UnnamedExpr(expr) => column_name(expr),
+        SelectItem::ExprWithAlias { alias, .. } => Some(fold(alias)),
+        _ => Some("*".into()),
+    });
+    Some(names.collect())
 }
 
 /// The columns that a statement returns.
@@ -125,6 +150,7 @@ impl Relation {
                     name,
                     content: others.clone(),
                     from_wildcard: false,
+                    not_null: false,
                 }),
                 (None, None) => {}
             }
@@ -290,10 +316,18 @@ impl Tracer<'_> {
         };
         // `old` and `new` are the row before and after the change.
         let changed = scope.relations.first()?;
-        let row = |name: &str| Relation {
-            name: name.into(),
-            schema: None,
-            ..changed.clone()
+        let row = |name: &str| {
+            let mut columns = changed.columns.to_vec();
+            // A new row has no old one, and a deleted row no new one.
+            columns
+                .iter_mut()
+                .for_each(|column| column.not_null = false);
+            Relation {
+                name: name.into(),
+                schema: None,
+                columns: Rc::new(columns),
+                ..changed.clone()
+            }
         };
         let versions = Scope {
             relations: vec![row("old"), row("new")],
@@ -382,6 +416,7 @@ impl Tracer<'_> {
                             name: Some(format!("column{}", index + 1)),
                             content: self.value(expr, &scope)?,
                             from_wildcard: false,
+                            not_null: false,
                         });
                     }
                     rows.push(columns);
@@ -532,9 +567,43 @@ impl Tracer<'_> {
                 name,
                 content: self.value(expr, scope)?,
                 from_wildcard: false,
+                not_null: self.not_null(expr, scope),
             });
         }
         Some(columns)
+    }
+
+    /// Only for the tables of this query. A join in the query around it can make a column null, and
+    /// that is not visible from here.
+    fn not_null(&mut self, expr: &Expr, scope: &Scope<'_>) -> bool {
+        let in_table = |relation: &Relation, name: &str| {
+            let mut columns = relation.columns.iter();
+            let column = columns.find(|column| column.name.as_deref() == Some(name));
+            column.map(|column| column.not_null)
+        };
+        let own = &scope.relations;
+        match expr {
+            Expr::Nested(expr) => self.not_null(expr, scope),
+            Expr::Identifier(name) => {
+                let name = fold(name);
+                let mut found = own.iter().filter_map(|table| in_table(table, &name));
+                found.next() == Some(true) && found.all(|not_null| not_null)
+            }
+            Expr::CompoundIdentifier(parts) => {
+                let Some((column, table)) = parts.split_last() else {
+                    return false;
+                };
+                let table = scope.relation(&ObjectName::from(table.to_vec()));
+                let table = table.filter(|table| own.iter().any(|own| std::ptr::eq(own, *table)));
+                table.and_then(|table| in_table(table, &fold(column))) == Some(true)
+            }
+            // Any other subquery is null when it finds no row.
+            Expr::Subquery(query) if is_from_list(query) => {
+                let columns = self.query(query, Some(scope)).unwrap_or_default();
+                matches!(columns.as_slice(), [only] if only.not_null)
+            }
+            _ => false,
+        }
     }
 
     fn arguments(&mut self, arguments: &[FunctionArg], scope: &Scope<'_>) -> Option<Content> {
@@ -574,6 +643,20 @@ impl Tracer<'_> {
             ControlFlow::Break(()) => None,
         }
     }
+}
+
+/// The alias for a list of rows, in SQL that asks what one of its columns can be. The answer is
+/// about the rows that there are.
+pub const ROWS: &str = "rows of a list";
+
+fn is_from_list(query: &Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let mut relations = select.from.iter().map(|table| &table.relation);
+    relations.any(|relation| {
+        matches!(relation, TableFactor::Derived { alias: Some(alias), .. } if alias.name.value == ROWS)
+    })
 }
 
 fn subselect(name: String, columns: Rc<Vec<Column>>) -> Relation {
@@ -618,6 +701,7 @@ fn merged(mut columns: Vec<Column>, others: &[Column]) -> Option<Vec<Column>> {
     for (column, other) in columns.iter_mut().zip(others) {
         column.content.add(&other.content);
         column.from_wildcard |= other.from_wildcard;
+        column.not_null &= other.not_null;
     }
     Some(columns)
 }
@@ -744,7 +828,7 @@ fn column_name(expr: &Expr) -> Option<String> {
 }
 
 /// The name as it is in the catalog.
-fn fold(ident: &Ident) -> String {
+pub fn fold(ident: &Ident) -> String {
     match ident.quote_style {
         Some(_) => ident.value.clone(),
         None => ident.value.to_lowercase(),

@@ -1,0 +1,197 @@
+# Joins, lists and batches for `salvo generate`, to copy into a file in `queries/`.
+#
+# Each query is one statement, so either all of it happens or nothing, and it goes to Postgres once, however long the
+# list is. The JSON above a query is what the client sends (->) and gets (<-). The tables behind it:
+#
+#   create table users (id uuid primary key, name text not null);
+#   create table posts (
+#     id uuid primary key default uuidv7(), user_id uuid not null references users,
+#     title text not null, body text, tags text[] not null default '{}'
+#   );
+#   create table comments (
+#     id uuid primary key default uuidv7(), post_id uuid not null references posts,
+#     user_id uuid references users, body text not null
+#   );
+#   create table settings (
+#     user_id uuid references users, key text, value text not null, primary key (user_id, key)
+#   );
+#   create index on posts (user_id);
+#   create index on comments (post_id);
+#
+# Columns that a list is matched by need an index, like `comments (post_id)`. And two requests that change the same rows
+# in a different order can end in a deadlock, then one of them answers 409. The queries below avoid that with `order by`,
+# so keep it when you copy them. `id = any(:ids)` does not need it.
+#
+# A field in the `select` of a subquery is text for Postgres, unless you write its type there: `p.id::uuid`.
+
+
+# ---- Read from several tables ----
+
+# A dot in a name makes an object. After a left join it is null when there is no such row, here for a comment without a
+# user. `array(select …) as name` makes a list of objects, which is empty without rows.
+# <- [{"id": "…", "title": "…", "author": {"id": "…", "name": "Ann"},
+#      "comments": [{"id": "…", "body": "…", "writer": null}]}]
+[list_posts]
+route = "GET /posts"
+returns = "many"
+row = "Post"
+sql = '''
+select p.id, p.title, u.id as "author.id", u.name as "author.name",
+  array(
+    select c.id, c.body, w.id as "writer.id", w.name as "writer.name"
+    from comments c left join users w on w.id = c.user_id
+    where c.post_id = p.id order by c.id
+  ) as comments
+from posts p join users u on u.id = p.user_id
+order by p.id desc limit least(coalesce(:limit?, 20), 100)
+'''
+
+
+# ---- Create, change and save many ----
+
+# `:posts` is a list of objects. In the SQL it is a table, `p.title` is a field that every object needs, and `p.body?`
+# one that it may leave out. `params.posts.id` gives each a new id.
+# -> {"posts": [{"title": "One", "body": "…", "tags": ["a"]}, {"title": "Two", "tags": []}]}
+# <- [{"id": "…", "title": "One"}, {"id": "…", "title": "Two"}]
+[create_posts]
+route = "POST /posts/batch"
+returns = "many"
+params.user_id = "login"
+params.posts.id = "uuidv7"
+sql = '''
+insert into posts (id, user_id, title, body, tags)
+select p.id, :user_id, p.title, p.body?, p.tags from :posts p
+returning id, title
+'''
+
+# Each object has values of its own. What is left out stays as it is, and `"body": null` clears the body. Posts of others
+# do not match, so they are left alone and not counted. `own` locks the rows in order.
+# -> {"posts": [{"id": "…", "title": "New"}, {"id": "…", "body": null}]}
+# <- {"count": 2}
+[update_posts]
+route = "PATCH /posts/batch"
+returns = "count"
+params.user_id = "login"
+sql = '''
+with own as (
+  select id from posts where id in (select p.id::uuid from :posts p) and user_id = :user_id order by id for update
+)
+update posts t set
+  title = coalesce(p.title?, t.title),
+  body = case when p.body.sent then p.body else t.body end
+from own join :posts p on p.id = own.id
+where t.id = own.id
+'''
+
+# The same change for many.
+# -> {"ids": ["…", "…"], "tag": "news"}
+[tag_posts]
+route = "POST /posts/tag"
+returns = "count"
+params.user_id = "login"
+sql = '''
+update posts set tags = array_append(tags, :tag)
+where id = any(:ids) and user_id = :user_id and :tag <> all(tags)
+'''
+
+# Creates or updates, when the client knows the key. The same key twice in one list answers 400.
+# -> {"settings": [{"key": "theme", "value": "dark"}, {"key": "language", "value": "en"}]}
+[save_settings]
+route = "PUT /settings"
+params.user_id = "login"
+sql = '''
+insert into settings (user_id, key, value)
+select :user_id, s.key, s.value from :settings s order by s.key
+on conflict (user_id, key) do update set value = excluded.value
+'''
+
+# Creates objects without an id and updates those with one. The server chooses new ids, and an id that is unknown or
+# belongs to someone else does nothing.
+# -> {"posts": [{"title": "New"}, {"id": "…", "title": "Changed"}]}
+# <- [{"id": "…", "title": "New"}, {"id": "…", "title": "Changed"}]
+[save_posts]
+route = "PUT /posts/batch"
+returns = "many"
+params.user_id = "login"
+sql = '''
+merge into posts t
+using (select s.id?::uuid, s.title, s.body? from :posts s order by s.id) p on t.id = p.id and t.user_id = :user_id
+when matched then update set title = p.title, body = p.body
+when not matched and p.id is null then insert (user_id, title, body) values (:user_id, p.title, p.body)
+returning t.id, t.title
+'''
+
+
+# ---- A row together with the rows that belong to it ----
+
+# -> {"title": "One", "comments": [{"body": "First!"}]}
+# <- {"id": "…", "comments": 1}
+[create_post_with_comments]
+route = "POST /posts"
+returns = "one"
+params.user_id = "login"
+params.id = "uuidv7"
+sql = '''
+with post as (
+  insert into posts (id, user_id, title) values (:id, :user_id, :title) returning id
+), added as (
+  insert into comments (post_id, user_id, body)
+  select post.id, :user_id, c.body from post, :comments c
+  returning id
+)
+select post.id, (select count(*) from added) as "comments!" from post
+'''
+
+# Afterwards the post has exactly these comments: those with an id are updated, those without are new, and the rest is
+# deleted. An empty list deletes all. Two such requests at the same moment can both add their new ones. (`merge` can do
+# it alone with `when not matched by source`, but then it reads the whole table.)
+# -> {"comments": [{"id": "…", "body": "Changed"}, {"body": "New"}]}
+[replace_comments]
+route = "PUT /posts/{post_id}/comments"
+params.user_id = "login"
+sql = '''
+with post as (
+  select id from posts where id = :post_id and user_id = :user_id for update
+), gone as (
+  delete from comments t using post
+  where t.post_id = post.id and not exists (select from :comments c where c.id = t.id)
+)
+merge into comments t
+using (select post.id as post_id, c.id?, c.body from post, :comments c) n on t.id = n.id and t.post_id = n.post_id
+when matched then update set body = n.body
+when not matched and n.id is null then insert (post_id, user_id, body) values (n.post_id, :user_id, n.body)
+'''
+
+
+# ---- Delete many ----
+
+# Many ids do not fit into a URL, so this is a POST. Children go first, unless their foreign key says
+# `on delete cascade`: then the last line is enough, with `id = any(:ids) and user_id = :user_id`.
+# -> {"ids": ["…", "…"]}
+# <- {"count": 2}
+[delete_posts]
+route = "POST /posts/delete"
+returns = "count"
+params.user_id = "login"
+sql = '''
+with own as (
+  select id from posts where id = any(:ids) and user_id = :user_id
+), children as (
+  delete from comments where post_id in (select id from own)
+)
+delete from posts where id in (select id from own)
+'''
+
+# Another table decides what may go: the author of a post deletes comments that others wrote. `returning` says which ones
+# are gone.
+# -> {"ids": ["…", "…"]}
+# <- [{"id": "…"}]
+[delete_comments]
+route = "POST /comments/delete"
+returns = "many"
+params.user_id = "login"
+sql = '''
+delete from comments c using posts p
+where c.id = any(:ids) and p.id = c.post_id and p.user_id = :user_id
+returning c.id
+'''

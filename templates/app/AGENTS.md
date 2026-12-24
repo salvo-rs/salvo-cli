@@ -7,7 +7,8 @@ An API with Salvo 2.0, sqlx and Postgres. It uses the `salvo` CLI, which explain
 1. If the tables change, add `migrations/<next number>_<name>.sql` and apply it with `cargo run -- migrate`. Never edit
    a migration that others may have applied.
 2. Write the SQL and its route in `queries/<name>.toml`, as `queries/users.toml` does. `salvo generate --help` explains
-   every key.
+   every key, and `salvo generate --examples` has queries to copy for joins, for lists of objects in requests and
+   answers, and for creating, changing, upserting or deleting many rows at once. Prefer one such query to a loop.
 3. Run `salvo generate`. It checks the SQL against the database and writes `src/queries/`. New routes are under `/api`
    right away.
 4. Add a test to `src/tests.rs` and run `cargo test`.

@@ -51,7 +51,7 @@ impl Catalog for Rules {
         let table = tables.find(|table| {
             table.name == name && schema.map_or(table.is_visible, |schema| table.schema == schema)
         })?;
-        let columns = table.columns.iter().map(|column| Column {
+        let columns = table.columns.iter().map(|(column, not_null)| Column {
             name: Some(column.clone()),
             content: Content {
                 private: self
@@ -60,6 +60,7 @@ impl Catalog for Rules {
                 row: None,
             },
             from_wildcard: false,
+            not_null: *not_null,
         });
         Some(columns.collect())
     }
@@ -94,7 +95,7 @@ impl Rules {
             let private = Private::parse(text)?;
             let exists = rules.tables.iter().any(|table| {
                 let mut columns = table.columns.iter();
-                columns.any(|column| private.covers(&table.schema, &table.name, column))
+                columns.any(|(column, _)| private.covers(&table.schema, &table.name, column))
             });
             if !exists {
                 bail!("the database has no column {text:?}");
@@ -149,7 +150,12 @@ impl Rules {
     }
 
     /// Whether each column of the result has to stay on the server. Fails if a client would get it.
-    pub fn check(&self, query: &Query, description: &Description) -> Result<Vec<bool>, String> {
+    pub fn check(
+        &self,
+        query: &Query,
+        text: &str,
+        description: &Description,
+    ) -> Result<Vec<bool>, String> {
         let columns = &description.columns;
         // Without the suffix that overrules whether the column can be null.
         let names: Vec<&str> = columns
@@ -160,7 +166,7 @@ impl Rules {
             .iter()
             .map(|column| column.origin.as_ref())
             .collect();
-        let (findings, has_wildcard) = self.findings(&query.sql.text, &origins);
+        let (findings, has_wildcard) = self.findings(text, &origins);
 
         for allowed in &query.allow_private {
             let mut results = names.iter().zip(&findings);
@@ -270,7 +276,10 @@ mod tests {
             schema: schema.into(),
             name: name.into(),
             is_visible: schema == "public",
-            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            columns: columns
+                .iter()
+                .map(|column| ((*column).to_owned(), true))
+                .collect(),
         })
         .into()
     }
@@ -301,6 +310,60 @@ mod tests {
         for sql in statements {
             assert_eq!(last(sql), Content::default(), "{sql}");
         }
+    }
+
+    #[test]
+    fn knows_which_columns_of_a_list_are_never_null() {
+        let is_not_null = |list: &str| {
+            let rows = trace::ROWS;
+            let sql = format!(
+                "with x as (select id, max(name) as name from users group by id) \
+                 select (select c1 from ({list}) \"{rows}\" (c1) limit 1) \
+                 from users u left join posts p on p.user_id = u.id"
+            );
+            let columns = trace::results(&parse(&sql).unwrap(), &rules()).unwrap();
+            columns[0].not_null
+        };
+        for list in [
+            "select t.id from tasks t",
+            "select (id) from tasks",
+            "select t.id from (select id from tasks) t",
+            "select x.id from x",
+        ] {
+            assert!(is_not_null(list), "{list}");
+        }
+        for list in [
+            // Finds nothing, perhaps.
+            "select (select id from tasks where id = 1)",
+            "select (select c1 from (select id from tasks) x (c1) limit 1)",
+            // The left join in the query around the list decides about these.
+            "select p.id from tasks t",
+            "select (p.id) from tasks t",
+            "select title from tasks t",
+            "select t.id from (select p.id) t",
+            "select x.name from x",
+            "select max(t.id) from tasks t",
+            "select t.id from tasks t union select null",
+        ] {
+            assert!(!is_not_null(list), "{list}");
+        }
+    }
+
+    #[test]
+    fn finds_private_columns_in_lists() {
+        private(
+            "password_hash",
+            &[
+                "select (select coalesce(json_agg(json_build_object('id', x.c1, 'o', case when x.c1 is not null then \
+                 json_build_object('p', x.c2) end)), '[]') from (select id, password_hash from users) x (c1, c2))",
+                "select (select json_agg(json_build_object('l', x.c1)) from (select (select json_agg(json_build_object(\
+                 'p', x.c1)) from (select u.password_hash from users u) x (c1)) from posts) x (c1))",
+            ],
+        );
+        public(&[
+            "select (select json_agg(json_build_object('id', x.c1)) from (select id, password_hash from users) x (c1, c2))",
+            "select p.title from unnest($1::uuid[], $2::text[]) as p (id, title)",
+        ]);
     }
 
     #[test]
