@@ -23,6 +23,8 @@ pub struct Module {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Manifest {
+    /// One line for `salvo list`.
+    pub summary: String,
     pub kind: Kind,
     /// Rust module name, unless the user picks another with `--as`.
     pub module: String,
@@ -100,18 +102,33 @@ impl Module {
     }
 }
 
+/// The names of all modules, sorted.
+pub fn names(from: Option<&Path>) -> Result<Vec<String>> {
+    let mut names: Vec<String> = match from {
+        Some(directory) => std::fs::read_dir(directory)
+            .with_context(|| format!("cannot read {}", directory.display()))?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.join("module.toml").is_file())
+            .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+            .collect(),
+        None => Builtin::iter()
+            .filter_map(|path| path.strip_suffix("/module.toml").map(str::to_owned))
+            .collect(),
+    };
+    names.sort();
+    Ok(names)
+}
+
 fn unknown(name: &str, from: Option<&Path>) -> anyhow::Error {
     let message = match from {
         Some(directory) => format!(
             "no module `{name}` in {}: expected {name}/module.toml and {name}/module.rs",
             directory.display()
         ),
-        None => {
-            let names: Vec<_> = Builtin::iter()
-                .filter_map(|path| path.strip_suffix("/module.toml").map(str::to_owned))
-                .collect();
-            format!("no module `{name}`, available: {}", names.join(", "))
-        }
+        None => format!(
+            "no module `{name}`, available: {}. `salvo list` describes them",
+            names(None).unwrap_or_default().join(", ")
+        ),
     };
     Failure::error("UNKNOWN_MODULE", message)
 }

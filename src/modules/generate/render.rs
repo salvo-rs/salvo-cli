@@ -29,7 +29,7 @@ struct Field {
 }
 
 /// Names in the generated code that come from other crates or from this file.
-const TAKEN: [&str; 19] = [
+const TAKEN: [&str; 21] = [
     "Value",
     "Uuid",
     "DateTime",
@@ -42,7 +42,9 @@ const TAKEN: [&str; 19] = [
     "Router",
     "Request",
     "Depot",
-    "StatusCode",
+    "NoContent",
+    "ToSchema",
+    "ToParameters",
     "PgPool",
     "PgExecutor",
     "QueryError",
@@ -54,7 +56,16 @@ const TAKEN: [&str; 19] = [
 pub struct Settings {
     /// E.g. `crate::query_error`. `None` when no query has a route.
     pub error_module: Option<String>,
-    pub login: Option<String>,
+    pub login: Option<Login>,
+    /// Names that several files use for structs in the API docs.
+    pub ambiguous: BTreeSet<String>,
+}
+
+pub struct Login {
+    /// E.g. `crate::hoops::jwt_auth::user_id`.
+    pub function: String,
+    /// Logins come as `Authorization: Bearer …`.
+    pub bearer: bool,
 }
 
 impl<'a> Typed<'a> {
@@ -221,17 +232,29 @@ fn rust_name(name: &str) -> Option<String> {
         .find(|name| syn::parse_str::<syn::Ident>(name).is_ok())
 }
 
+/// What a struct is for decides what it derives.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Row,
+    /// Passed to a query function, and not read from a request.
+    Params,
+    Body,
+    QueryString,
+}
+
 /// The code for one query file, or every name that is used twice.
 pub fn query_file(
     file: &QueryFile,
     queries: &[Typed],
     settings: &Settings,
 ) -> Result<String, Vec<String>> {
+    let has_routes = queries.iter().any(|typed| typed.query.route.is_some());
     let mut code = String::new();
     let mut structs: Vec<(String, Vec<Field>)> = Vec::new();
     let mut problems = Vec::new();
     for typed in queries {
-        let mut add = |name: String, derives: &str, fields: &[Field], shared: bool| {
+        let mut add = |name: String, purpose: Purpose, fields: &[Field]| {
+            let shared = purpose == Purpose::Row && typed.query.row.is_some();
             let existing = structs.iter().find(|(other, _)| *other == name);
             if let Some((_, other)) = existing {
                 if !shared || other != fields {
@@ -250,29 +273,28 @@ pub fn query_file(
                     file.path, typed.query.name
                 ));
             }
-            write_struct(&mut code, &name, derives, fields);
+            let schema = (has_routes && matches!(purpose, Purpose::Row | Purpose::Body))
+                .then(|| schema_name(file, &name, settings));
+            write_struct(&mut code, &name, purpose, schema, fields);
             structs.push((name, fields.to_vec()));
         };
         if !typed.columns.is_empty() {
-            let derives = "Debug, Clone, Serialize, sqlx::FromRow";
-            add(
-                typed.row_name(),
-                derives,
-                &typed.columns,
-                typed.query.row.is_some(),
-            );
+            add(typed.row_name(), Purpose::Row, &typed.columns);
         }
+        let client = match &typed.query.route {
+            Some(route) if route.has_body() => Purpose::Body,
+            _ => Purpose::QueryString,
+        };
         if typed.params.len() > 1 {
-            let derives = if typed.client_sends_all() {
-                "Debug, Clone, Deserialize"
+            let purpose = if typed.client_sends_all() {
+                client
             } else {
-                "Debug, Clone"
+                Purpose::Params
             };
             add(
                 format!("{}Params", typed.type_name()),
-                derives,
+                purpose,
                 &typed.params,
-                false,
             );
         }
         if let Some(route) = &typed.query.route
@@ -280,23 +302,17 @@ pub fn query_file(
         {
             let fields: Vec<Field> = typed.client_fields().into_iter().cloned().collect();
             if !fields.is_empty() {
-                add(
-                    typed.client_struct(route),
-                    "Debug, Clone, Deserialize",
-                    &fields,
-                    false,
-                );
+                add(typed.client_struct(route), client, &fields);
             }
         }
         write_function(&mut code, typed);
         if let Some(route) = &typed.query.route {
-            write_handler(&mut code, typed, route, settings);
+            write_handler(&mut code, file, typed, route, settings);
         }
     }
     if !problems.is_empty() {
         return Err(problems);
     }
-    let has_routes = queries.iter().any(|typed| typed.query.route.is_some());
     if has_routes {
         write_router(&mut code, file, queries);
     }
@@ -341,10 +357,6 @@ fn imports(code: &str, queries: &[Typed], has_routes: bool, settings: &Settings)
         "rust_decimal",
         list(&[("Decimal", uses(RustType::Decimal))]),
     );
-    add(
-        "salvo::http",
-        list(&[("StatusCode", code.contains("StatusCode"))]),
-    );
     add("salvo::prelude", list(&[("*", has_routes)]));
     add(
         "serde",
@@ -370,6 +382,9 @@ fn imports(code: &str, queries: &[Typed], has_routes: bool, settings: &Settings)
     if has_routes {
         own.insert("pool".into());
     }
+    if code.contains("Result<NoContent") {
+        own.insert("NoContent".into());
+    }
     let own = own.into_iter().collect::<Vec<_>>().join(", ");
     let mut text = lines.concat().replace("{*}", "*");
     text.push('\n');
@@ -382,11 +397,60 @@ fn imports(code: &str, queries: &[Typed], has_routes: bool, settings: &Settings)
     text
 }
 
-fn write_struct(code: &mut String, name: &str, derives: &str, fields: &[Field]) {
-    let _ = writeln!(code, "\n#[derive({derives})]\npub struct {name} {{");
+/// The structs of a file that appear in the API docs.
+pub fn schemas(queries: &[Typed]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if queries.iter().any(|typed| typed.query.route.is_some()) {
+        for typed in queries {
+            if !typed.columns.is_empty() {
+                names.insert(typed.row_name());
+            }
+            if let Some(route) = typed.query.route.as_ref().filter(|route| route.has_body()) {
+                names.insert(typed.client_struct(route));
+            }
+        }
+    }
+    names
+}
+
+/// Without a name of its own, a struct appears with its whole Rust path.
+fn schema_name(file: &QueryFile, name: &str, settings: &Settings) -> String {
+    if settings.ambiguous.contains(name) {
+        format!("{}{name}", pascal_case(&file.name))
+    } else {
+        name.to_owned()
+    }
+}
+
+fn write_struct(
+    code: &mut String,
+    name: &str,
+    purpose: Purpose,
+    schema: Option<String>,
+    fields: &[Field],
+) {
+    let derives = match purpose {
+        Purpose::Row if schema.is_some() => "Debug, Clone, Serialize, ToSchema, sqlx::FromRow",
+        Purpose::Row => "Debug, Clone, Serialize, sqlx::FromRow",
+        Purpose::Params => "Debug, Clone",
+        Purpose::Body => "Debug, Clone, Deserialize, ToSchema",
+        Purpose::QueryString => "Debug, Clone, Deserialize, ToParameters",
+    };
+    let _ = write!(code, "\n#[derive({derives})]");
+    if let Some(schema) = &schema {
+        let _ = write!(code, "\n#[salvo(schema(name = {schema:?}))]");
+    }
+    let _ = writeln!(code, "\npub struct {name} {{");
+    let attribute = match purpose {
+        Purpose::QueryString => Some("parameter"),
+        _ => schema.map(|_| "schema"),
+    };
     for field in fields {
-        if let Some(column) = &field.column {
+        if let Some(column) = field.column.as_ref().filter(|_| purpose == Purpose::Row) {
             let _ = writeln!(code, "    #[sqlx(rename = {column:?})]");
+        }
+        if let (Some(attribute), Some(ty)) = (attribute, field.ty.documented(field.optional)) {
+            let _ = writeln!(code, "    #[salvo({attribute}(value_type = {ty}))]");
         }
         let _ = writeln!(
             code,
@@ -396,6 +460,16 @@ fn write_struct(code: &mut String, name: &str, derives: &str, fields: &[Field]) 
         );
     }
     code.push_str("}\n");
+}
+
+fn write_summary(code: &mut String, query: &Query) {
+    for line in query
+        .summary
+        .iter()
+        .flat_map(|summary| summary.trim().lines())
+    {
+        let _ = write!(code, "\n/// {}", line.trim());
+    }
 }
 
 /// The method that runs the SQL.
@@ -422,7 +496,11 @@ fn write_function(code: &mut String, typed: &Typed) {
         ),
         None => ("query", "u64".to_owned(), "execute"),
     };
+    write_summary(code, typed.query);
     if typed.query.returns.is_none() {
+        if typed.query.summary.is_some() {
+            code.push_str("\n///");
+        }
         code.push_str("\n/// Returns how many rows changed.");
     }
     let _ = write!(
@@ -477,7 +555,13 @@ fn string_literal(text: &str) -> String {
     }
 }
 
-fn write_handler(code: &mut String, typed: &Typed, route: &Route, settings: &Settings) {
+fn write_handler(
+    code: &mut String,
+    file: &QueryFile,
+    typed: &Typed,
+    route: &Route,
+    settings: &Settings,
+) {
     let name = &typed.query.name;
     let client = typed.client_fields();
     let needs_request = !client.is_empty() || !route.params.is_empty();
@@ -489,11 +573,17 @@ fn write_handler(code: &mut String, typed: &Typed, route: &Route, settings: &Set
     let returns = match typed.query.returns {
         Some(Returns::One) => format!("Json<{}>", typed.row_name()),
         Some(Returns::Many) => format!("Json<Vec<{}>>", typed.row_name()),
-        None => "StatusCode".to_owned(),
+        None => "NoContent".to_owned(),
     };
+    write_summary(code, typed.query);
+    let _ = write!(
+        code,
+        "\n#[endpoint({})]",
+        documentation(file, typed, route, settings)
+    );
     let _ = writeln!(
         code,
-        "\n#[handler]\nasync fn handle_{name}({request}depot: &Depot) -> Result<{returns}, QueryError> {{"
+        "\nasync fn handle_{name}({request}depot: &Depot) -> Result<{returns}, QueryError> {{"
     );
 
     // First, so that a caller without a login learns nothing about the request format.
@@ -504,7 +594,7 @@ fn write_handler(code: &mut String, typed: &Typed, route: &Route, settings: &Set
                 "    let login_{}: {} = {}(depot).ok_or(QueryError::Unauthorized)?;",
                 param.name,
                 field.ty.owned(false),
-                settings.login.as_deref().unwrap_or_default()
+                settings.login.as_ref().map_or("", |login| &login.function)
             );
         }
     }
@@ -577,11 +667,77 @@ fn write_handler(code: &mut String, typed: &Typed, route: &Route, settings: &Set
         None if !route.params.is_empty() => writeln!(
             code,
             "    match {call} {{\n        0 => Err(QueryError::NotFound),\n        \
-             _ => Ok(StatusCode::NO_CONTENT),\n    }}"
+             _ => Ok(NoContent),\n    }}"
         ),
-        None => writeln!(code, "    {call};\n    Ok(StatusCode::NO_CONTENT)"),
+        None => writeln!(code, "    {call};\n    Ok(NoContent)"),
     };
     code.push_str("}\n");
+}
+
+/// `insert into … values (…) returning …`
+fn always_returns_a_row(sql: &str) -> bool {
+    let sql = sql.to_lowercase();
+    let mut words = sql.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.next() == Some("insert")
+        && words.any(|word| word == "values")
+        && !sql.contains("conflict")
+}
+
+/// What the API docs say about an endpoint, apart from what Salvo sees in its signature.
+fn documentation(file: &QueryFile, typed: &Typed, route: &Route, settings: &Settings) -> String {
+    let client = typed.client_fields();
+    let mut parts = vec![
+        // Unique in the document, and a good name for a function in a generated client.
+        format!("operation_id = \"{}_{}\"", file.name, typed.query.name),
+        format!("tags({:?})", file.name),
+    ];
+    let mut parameters: Vec<String> = route
+        .params
+        .iter()
+        .filter_map(|name| {
+            let params = &typed.query.sql.params;
+            let index = params.iter().position(|param| param.name == *name)?;
+            let ty = &typed.params[index].ty;
+            let ty = ty.documented(false).unwrap_or_else(|| ty.owned(false));
+            Some(format!("({name:?} = {ty}, Path)"))
+        })
+        .collect();
+    if !client.is_empty() && !route.has_body() {
+        parameters.push(typed.client_struct(route));
+    }
+    if !parameters.is_empty() {
+        parts.push(format!("parameters({})", parameters.join(", ")));
+    }
+    if !client.is_empty() && route.has_body() {
+        parts.push(format!("request_body = {}", typed.client_struct(route)));
+    }
+
+    let login = typed.uses_login();
+    if login && settings.login.as_ref().is_some_and(|login| login.bearer) {
+        parts.push("security([\"bearer\" = []])".into());
+    }
+    let one =
+        typed.query.returns == Some(Returns::One) && !always_returns_a_row(&typed.query.sql.text);
+    let codes = [
+        ("200", typed.query.returns.is_some()),
+        ("204", typed.query.returns.is_none()),
+        ("400", !client.is_empty() || !route.params.is_empty()),
+        ("401", login),
+        (
+            "404",
+            one || (typed.query.returns.is_none() && !route.params.is_empty()),
+        ),
+        ("409", route.method != "GET"),
+        ("413", !client.is_empty() && route.has_body()),
+        ("500", true),
+    ];
+    let codes: Vec<_> = codes
+        .iter()
+        .filter(|(_, used)| *used)
+        .map(|(code, _)| *code)
+        .collect();
+    parts.push(format!("status_codes({})", codes.join(", ")));
+    format!("\n    {},\n", parts.join(",\n    "))
 }
 
 fn write_router(code: &mut String, file: &QueryFile, queries: &[Typed]) {
@@ -623,14 +779,37 @@ fn write_router(code: &mut String, file: &QueryFile, queries: &[Typed]) {
     code.push_str("\n}\n");
 }
 
+const NO_CONTENT: &str = r#"
+/// The answer when a query worked and has nothing to return.
+struct NoContent;
+
+impl Scribe for NoContent {
+    fn render(self, res: &mut Response) {
+        res.status_code(StatusCode::NO_CONTENT);
+    }
+}
+
+impl EndpointOutRegister for NoContent {
+    fn register(components: &mut Components, operation: &mut Operation) {
+        let response = salvo::oapi::Response::new("Done");
+        operation.merge_response(components, "204", response);
+    }
+}
+"#;
+
 /// `mod.rs`: the enums and one router for everything.
 pub fn root(
-    files: &[(&QueryFile, bool)],
+    files: &[(&QueryFile, &[Typed])],
     directory: &str,
     enums: &Enums,
     settings: &Settings,
 ) -> Result<String, Vec<String>> {
-    let has_routes = files.iter().any(|(_, has_routes)| *has_routes);
+    let routes = |queries: &[Typed]| queries.iter().any(|typed| typed.query.route.is_some());
+    let has_routes = files.iter().any(|(_, queries)| routes(queries));
+    let answers_nothing = files.iter().any(|(_, queries)| {
+        let mut queries = queries.iter().map(|typed| typed.query);
+        queries.any(|query| query.route.is_some() && query.returns.is_none())
+    });
     let mut code = format!("{MARKER} from {directory}/*.toml. Edit those files, not this one.\n\n");
     code.push_str(
         "// Not every project calls every query.\n#![allow(dead_code, non_snake_case)]\n\n",
@@ -639,6 +818,9 @@ pub fn root(
         let _ = writeln!(code, "pub mod {};", file.name);
     }
     code.push('\n');
+    if answers_nothing {
+        code.push_str("use salvo::http::StatusCode;\nuse salvo::oapi::{Components, Operation};\n");
+    }
     if has_routes {
         code.push_str("use salvo::prelude::*;\n");
     }
@@ -655,10 +837,15 @@ pub fn root(
     let mut problems = Vec::new();
     for (name, definition) in enums {
         let mut variants = BTreeSet::new();
+        let (derive, attribute) = if has_routes {
+            ("ToSchema, ", format!("#[salvo(schema(name = {name:?}))]\n"))
+        } else {
+            ("", String::new())
+        };
         let _ = writeln!(
             code,
-            "\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]\n\
-             #[sqlx(type_name = {:?})]\npub enum {name} {{",
+            "\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, {derive}sqlx::Type)]\n\
+             {attribute}#[sqlx(type_name = {:?})]\npub enum {name} {{",
             definition.name
         );
         for label in &definition.labels {
@@ -682,13 +869,16 @@ pub fn root(
             "\n/// Every route in `{directory}/`. To treat some differently, e.g. to require a login, use the `router` of\n\
              /// each file and add a hoop to it.\npub fn router(pool: PgPool) -> Router {{\n    Router::new()"
         );
-        for (file, _) in files.iter().filter(|(_, has_routes)| *has_routes) {
+        for (file, _) in files.iter().filter(|(_, queries)| routes(queries)) {
             let _ = write!(code, "\n        .push({}::router(pool.clone()))", file.name);
         }
         code.push_str(
             "\n}\n\n/// `router` put it there.\nfn pool(depot: &Depot) -> Result<&PgPool, QueryError> {\n    \
              depot\n        .get_typed()\n        .map_err(|_| QueryError::Database(sqlx::Error::PoolClosed))\n}\n",
         );
+    }
+    if answers_nothing {
+        code.push_str(NO_CONTENT);
     }
     if problems.is_empty() {
         Ok(code)

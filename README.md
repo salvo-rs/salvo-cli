@@ -92,6 +92,7 @@ Modules target Salvo 2.0.
 
 ```bash
 salvo init                       # once: detects your crate, hoops directory and error type, writes salvo.toml
+salvo list                       # which modules there are
 salvo add jwt-auth --dry-run     # shows every file that would change
 salvo add jwt-auth               # adds the source, crates, environment variables and `mod` lines
 salvo diff                       # what you changed, and what is new in the registry since you added it
@@ -102,6 +103,7 @@ salvo update                     # merges what is new into your copy, keeping yo
 | :-- | :-- |
 | `jwt-auth` | Signed bearer tokens: `issue`, a hoop that reads the caller, and a hoop that requires a login |
 | `rate-limit` | Requests per client and minute, with `Retry-After`. Sees the real client behind a trusted proxy |
+| `query-error` | What the API from `salvo generate` answers when a request fails. Added by itself when needed |
 | `s3` | Files in S3 or compatible storage: put, get, delete, and signed URLs for uploads and downloads from a browser |
 
 There is no module for request ids and access logs, because Salvo has both: enable the `request-id` and `logging`
@@ -119,11 +121,12 @@ Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was instal
 
 ## Generate an API from SQL
 
-`salvo generate` turns SQL into the structs that go in and out, a function per query, handlers and a router. It works
-like sqlc, for [sqlx](https://github.com/launchbadge/sqlx) and Postgres. Write the queries in `queries/users.toml`:
+`salvo generate` turns SQL into the structs that go in and out, a function per query, handlers, a router and API docs.
+It works like sqlc, for [sqlx](https://github.com/launchbadge/sqlx) and Postgres. Write the queries in `queries/users.toml`:
 
 ```toml
 [list_users]
+summary = "Finds users by name, newest first"
 route = "GET /users"
 returns = "many"
 row = "User"
@@ -157,7 +160,9 @@ Then mount `queries::router(pool)`, or call `queries::users::create_user(&pool, 
 transaction. A query without a `route` only gets the function.
 
 - `:name` is a parameter and `:name?` one that may be left out. Values come from the path, then from the query string
-  or the JSON body.
+  or the JSON body, where `null` and left out are the same.
+- `returns = "one"` answers 404 when no row matched. A query that returns nothing answers 204, or 404 when its path has a
+  parameter and no row matched.
 - `params` marks values that the client must not choose: `"login"` is the id of the user who is logged in, `"uuidv7"` a
   new id. If the table has `default uuidv7()` (Postgres 18), leave the id out of the SQL instead.
 - Types, including enums, and whether a column can be null come from the database. Queries are prepared there but never
@@ -170,10 +175,38 @@ transaction. A query without a `route` only gets the function.
 
 Building the project needs no database.
 
+### API docs
+
+The generated endpoints describe themselves for OpenAPI: parameters, bodies, enums, which values can be null, who needs
+a login, and what errors look like. Serve the document and a page to try it out next to your router:
+
+```rust
+use salvo::oapi::SecurityScheme;
+use salvo::oapi::security::{Http, HttpAuthScheme};
+use salvo::prelude::*;
+
+let router = Router::new()
+    .hoop(hoops::jwt_auth::jwt_auth)
+    .push(queries::router(pool));
+let doc = OpenApi::new("My API", "1.0.0")
+    .add_security_scheme("bearer", SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)))
+    .merge_router(&router);
+let router = router
+    .push(doc.into_router("/openapi.json"))
+    .push(SwaggerUi::new("/openapi.json").into_router("/docs"));
+```
+
+Your own handlers appear there too if they use `#[endpoint]` instead of `#[handler]`. The document is public like any
+other route, so leave it out or put it behind a hoop if outsiders should not see it.
+
 ### For scripts and AI agents
 
-`init`, `add`, `diff`, `update` and `generate` never prompt. With `--json` they print a single JSON document to stdout,
-including for errors: `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
+An agent needs to know one thing, for example from your `AGENTS.md`: "This project uses the salvo CLI, start with
+`salvo --help`." From there each command explains itself: `salvo list` says what can be added, `salvo <command> --help`
+has examples and what to do when it fails, and results end with the steps that are left.
+
+Only `salvo new` prompts. Every other command takes `--json` and then prints a single JSON document to stdout, also when
+it fails: `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
 (explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way, `5` updated, with conflicts to
 resolve.
 

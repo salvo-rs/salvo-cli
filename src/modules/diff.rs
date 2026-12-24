@@ -8,7 +8,16 @@ use super::Outcome;
 use super::config::{Config, original_path};
 use super::registry::Module;
 
+const HELP: &str = "\
+Examples:
+  salvo diff              # every module
+  salvo diff jwt-auth     # one of them
+
+`local` is what you changed since you added the module, `upstream` what changed in the registry since then.
+`salvo update` merges the second into the first.";
+
 #[derive(clap::Args, Debug)]
+#[command(after_long_help = HELP)]
 pub struct Args {
     /// Module to compare. All installed modules when omitted
     name: Option<String>,

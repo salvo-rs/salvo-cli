@@ -1,3 +1,4 @@
+summary = "Limits requests per client and minute, also behind a trusted proxy"
 kind = "hoop"
 module = "rate_limit"
 next = [

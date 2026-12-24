@@ -1,3 +1,4 @@
+summary = "Logins with signed bearer tokens: issue them, read the caller, require a login"
 kind = "hoop"
 module = "jwt_auth"
 next = [

@@ -158,6 +158,31 @@ fn unsupported_versions_leave_the_project_untouched() {
 }
 
 #[test]
+fn list_works_before_and_after_init() {
+    let root = project(&[]);
+    let find = |report: &Value, name: &str| {
+        let modules = report["modules"].as_array().unwrap();
+        let module = modules.iter().find(|module| module["name"] == name);
+        module.unwrap().clone()
+    };
+    let before = succeed(&root, &["list"]);
+    assert_eq!(find(&before, "s3")["installed"], Value::Null);
+    assert!(before["modules"].as_array().unwrap().iter().all(|module| {
+        // Fits in a terminal.
+        module["summary"].as_str().unwrap().len() < 100
+    }));
+
+    let root = single_crate(SALVO);
+    succeed(&root, &["init"]);
+    succeed(&root, &["add", "jwt-auth"]);
+    let after = succeed(&root, &["list"]);
+    assert_eq!(
+        find(&after, "jwt-auth")["installed"],
+        "src/hoops/jwt_auth.rs"
+    );
+}
+
+#[test]
 fn errors_have_stable_codes() {
     let root = single_crate(SALVO);
     let code = |args: &[&str]| {

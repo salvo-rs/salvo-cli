@@ -1,3 +1,4 @@
+summary = "Files in S3 or compatible storage, with signed URLs for uploads and downloads from a browser"
 kind = "library"
 module = "s3"
 next = [

@@ -3,6 +3,7 @@
 //! The database's own message goes to the log and never to the client.
 
 use salvo::http::{ParseError, StatusCode};
+use salvo::oapi::{Components, Content, Operation};
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -17,6 +18,9 @@ pub enum QueryError {
     #[allow(dead_code, reason = "not every project has such a query")]
     NotFound,
     Database(sqlx::Error),
+    /// For handlers of your own that fail in some other way. Logged, never shown to the client.
+    #[allow(dead_code, reason = "the generated handlers do not need it")]
+    Internal(String),
 }
 
 impl From<ParseError> for QueryError {
@@ -51,6 +55,7 @@ impl QueryError {
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND", "not found".into()),
             Self::Database(error) => database_answer(error),
+            Self::Internal(_) => internal_error(),
         }
     }
 }
@@ -76,20 +81,26 @@ fn database_answer(error: &sqlx::Error) -> (StatusCode, &'static str, String) {
             "INVALID_VALUE",
             "a value is missing or not allowed".into(),
         ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            "internal error".into(),
-        ),
+        _ => internal_error(),
     }
 }
 
-#[derive(Serialize)]
+fn internal_error() -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "internal error".into(),
+    )
+}
+
+#[derive(Serialize, ToSchema)]
+#[salvo(schema(name = "Error"))]
 struct ErrorBody {
     error: ErrorDetail,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
+#[salvo(schema(name = "ErrorDetail"))]
 struct ErrorDetail {
     code: &'static str,
     message: String,
@@ -99,17 +110,40 @@ struct ErrorDetail {
 impl Scribe for QueryError {
     fn render(self, res: &mut Response) {
         let (status, code, message) = self.answer();
-        if let Self::Database(error) = &self {
-            if status.is_server_error() {
+        match &self {
+            Self::Internal(detail) => tracing::error!(detail, "request failed"),
+            Self::Database(error) if status.is_server_error() => {
                 tracing::error!(%error, "query failed");
-            } else {
-                tracing::debug!(%error, "query rejected");
             }
+            Self::Database(error) => tracing::debug!(%error, "query rejected"),
+            _ => {}
         }
         res.status_code(status);
         res.render(Json(ErrorBody {
             error: ErrorDetail { code, message },
         }));
+    }
+}
+
+/// For the API docs. Each generated endpoint lists those of these status codes that it can answer.
+impl EndpointOutRegister for QueryError {
+    fn register(components: &mut Components, operation: &mut Operation) {
+        for (code, description) in [
+            ("400", "The request is not valid"),
+            ("401", "Not logged in"),
+            ("404", "Not found"),
+            ("409", "Conflicts with what is already there"),
+            ("413", "The request body is too large"),
+            ("500", "Something went wrong on the server"),
+        ] {
+            let content = Content::new(ErrorBody::to_schema(components));
+            let response = salvo::oapi::Response::new(description);
+            operation.merge_response(
+                components,
+                code,
+                response.add_content("application/json", content),
+            );
+        }
     }
 }
 
@@ -125,6 +159,11 @@ mod tests {
     }
 
     #[handler]
+    async fn failed() -> Result<(), QueryError> {
+        Err(QueryError::Internal("secret detail".into()))
+    }
+
+    #[handler]
     async fn missing() -> Result<(), QueryError> {
         Err(QueryError::NotFound)
     }
@@ -133,15 +172,18 @@ mod tests {
     async fn database_details_stay_out_of_the_response() {
         let router = Router::new()
             .push(Router::with_path("broken").get(broken))
+            .push(Router::with_path("failed").get(failed))
             .push(Router::with_path("missing").get(missing));
         let service = Service::new(router);
 
-        let mut res = TestClient::get("http://127.0.0.1/broken")
-            .send(&service)
-            .await;
-        assert_eq!(res.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
-        let body = res.take_string().await.unwrap();
-        assert!(body.contains("INTERNAL_ERROR") && !body.contains("secret detail"));
+        for path in ["broken", "failed"] {
+            let mut res = TestClient::get(format!("http://127.0.0.1/{path}"))
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
+            let body = res.take_string().await.unwrap();
+            assert!(body.contains("INTERNAL_ERROR") && !body.contains("secret detail"));
+        }
 
         let res = TestClient::get("http://127.0.0.1/missing")
             .send(&service)

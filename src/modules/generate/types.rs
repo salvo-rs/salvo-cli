@@ -110,6 +110,12 @@ impl RustType {
         wrap(name, optional)
     }
 
+    /// The type to show in the API docs, when Salvo does not know this one.
+    pub fn documented(&self, optional: bool) -> Option<String> {
+        (*self.item() == Self::NaiveTime)
+            .then(|| self.owned(optional).replace("NaiveTime", "String"))
+    }
+
     /// As a function argument.
     pub fn borrowed(&self, optional: bool) -> String {
         let name = match self {

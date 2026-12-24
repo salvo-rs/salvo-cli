@@ -12,9 +12,8 @@ use super::registry::EnvVar;
 /// generated.
 pub fn add(plan: &mut Plan, root: &Path, variable: &EnvVar) -> Result<bool> {
     let example = root.join(".env.example");
-    if let Some(text) = plan.read(&example)?
-        && !has(&text, &variable.name)
-    {
+    let text = plan.read(&example)?.unwrap_or_default();
+    if !has(&text, &variable.name) {
         plan.write(example, append(text, variable, ""))?;
     }
     if variable.optional {
@@ -58,10 +57,10 @@ fn append(mut text: String, variable: &EnvVar, value: &str) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&format!(
-        "\n# {}\n{}={value}\n",
-        variable.help, variable.name
-    ));
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&format!("# {}\n{}={value}\n", variable.help, variable.name));
     text
 }
 

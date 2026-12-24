@@ -10,7 +10,17 @@ use super::plan::Plan;
 use super::registry::Module;
 use super::{Failure, Outcome};
 
+const HELP: &str = "\
+Examples:
+  salvo update --dry-run      # what would change
+  salvo update jwt-auth       # one module, or all without a name
+
+Keeps your changes. Where you and the registry changed the same lines, the file gets conflict markers as from
+`git merge` and the exit code is 5. Edit those places, then run the project's tests. UNRESOLVED_CONFLICT means
+that markers from last time are still there.";
+
 #[derive(clap::Args, Debug)]
+#[command(after_long_help = HELP)]
 pub struct Args {
     /// Module to update. All installed modules when omitted
     name: Option<String>,

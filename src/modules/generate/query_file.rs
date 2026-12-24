@@ -21,6 +21,8 @@ pub struct Query {
     pub name: String,
     pub route: Option<Route>,
     pub returns: Option<Returns>,
+    /// For the function and the API docs.
+    pub summary: Option<String>,
     /// Name of the struct for a row. Queries that share it must return the same columns.
     pub row: Option<String>,
     /// Parameters that do not come from the client.
@@ -47,6 +49,7 @@ pub enum Source {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    summary: Option<String>,
     route: Option<String>,
     returns: Option<Returns>,
     row: Option<String>,
@@ -204,6 +207,7 @@ impl Query {
             name: name.to_owned(),
             route,
             returns: entry.returns,
+            summary: entry.summary,
             row: entry.row,
             sources: entry.params,
             sql,

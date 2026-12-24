@@ -7,7 +7,19 @@ use super::config::FILE;
 use super::detect::{Package, Workspace};
 use super::{Failure, Outcome};
 
+const HELP: &str = "\
+Writes salvo.toml next to the workspace's Cargo.toml and changes nothing else. Run it once.
+
+  crate      The crate that gets the code. The only one that uses Salvo, or the one with --crate
+  hoops      Where middleware goes: an existing hoops, middleware or middlewares directory
+  error      The type your handlers return as an error, if there is one that implements Writer or Scribe
+  database   The database that sqlx is set up for
+
+Edit salvo.toml if it guessed wrong. AMBIGUOUS_CRATE means that several crates use Salvo: pick one with
+--crate. ALREADY_INITIALIZED means there is nothing left to do.";
+
 #[derive(clap::Args, Debug)]
+#[command(after_long_help = HELP)]
 pub struct Args {
     /// Crate to add modules to. Needed only when several crates use Salvo
     #[arg(long = "crate", value_name = "NAME")]
@@ -25,6 +37,7 @@ pub struct Report {
     hoops: String,
     error: Option<String>,
     database: Option<&'static str>,
+    next: [&'static str; 2],
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -57,6 +70,10 @@ pub fn run(args: &Args) -> Result<Report> {
         hoops: slashes(hoops.strip_prefix(package.directory())?),
         error: package.error_type()?,
         database: package.database(),
+        next: [
+            "`salvo list` shows the modules you can add.",
+            "`salvo generate --help` shows how to turn SQL into an API.",
+        ],
     };
     std::fs::write(file, report.to_toml())?;
     Ok(report)
@@ -125,12 +142,20 @@ impl Display for Report {
         writeln!(
             f,
             "  error     {}",
-            self.error.as_deref().unwrap_or("not found")
+            self.error
+                .as_deref()
+                .unwrap_or("none found, which is fine: added code brings its own")
         )?;
         write!(
             f,
             "  database  {}",
-            self.database.unwrap_or("no sqlx found")
-        )
+            self.database
+                .unwrap_or("no sqlx yet, `salvo generate` adds it")
+        )?;
+        write!(f, "\n\nNext:")?;
+        for step in self.next {
+            write!(f, "\n  - {step}")?;
+        }
+        Ok(())
     }
 }

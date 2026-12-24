@@ -11,7 +11,23 @@ use super::plan::Plan;
 use super::registry::{EnvVar, Kind, Manifest, Module};
 use super::{Failure, Outcome, declare, dependencies, env_file};
 
+const HELP: &str = "\
+Examples:
+  salvo list                       # which modules there are
+  salvo add jwt-auth --dry-run     # every file that would change
+  salvo add jwt-auth               # adds it and prints the steps that are left to you
+
+Adds the source, the crates and features it needs, `mod` declarations, and environment variables to
+.env.example. A generated secret goes to .env, and only if Git ignores that file. The source is yours to
+edit from then on. How to use it is explained at the top of the file.
+
+When it fails, nothing was changed:
+  FILE_EXISTS           The project has a file with that name. Add the module with --as <other_name>
+  UNSUPPORTED_VERSION   The message names the crates and versions it needs. Upgrade those first
+  UNKNOWN_MODULE        The message lists the modules there are";
+
 #[derive(clap::Args, Debug)]
+#[command(after_long_help = HELP)]
 pub struct Args {
     /// Module to add, e.g. `jwt-auth`
     name: String,
@@ -162,11 +178,12 @@ pub fn install(
     )?;
 
     let module = rust_path(package, &directory, rust_name)?;
-    let mut next: Vec<_> = requirements
-        .unset
-        .iter()
-        .map(|variable| variable.step())
-        .collect();
+    let mut next = setup_steps(
+        package,
+        manifest.env.iter().any(|variable| !variable.optional),
+        manifest.dependencies.contains_key("tracing"),
+    );
+    next.extend(requirements.unset.iter().map(|variable| variable.step()));
     next.extend(manifest.next.iter().filter_map(|step| {
         let step = match &config.error {
             Some(error) => step.replace("{error}", error),
@@ -185,6 +202,27 @@ pub fn install(
         dependencies: requirements.dependencies,
         next,
     })
+}
+
+/// What `main` has to do before the code can work, unless the project seems to do it already.
+pub fn setup_steps(package: &Package, reads_env: bool, logs: bool) -> Vec<String> {
+    let lacks = |name: &str| package.dependency(name).is_none();
+    let mut steps = Vec::new();
+    if reads_env && lacks("dotenvy") && lacks("dotenv") {
+        steps.push(
+            "Nothing loads `.env` by itself. For local development, run `cargo add dotenvy` and start `main` with \
+             `dotenvy::dotenv().ok();`."
+                .to_owned(),
+        );
+    }
+    if logs && lacks("tracing-subscriber") {
+        steps.push(
+            "Errors on the server are only logged, through `tracing`. To see them, run `cargo add tracing-subscriber` \
+             and call `tracing_subscriber::fmt::init();` in `main`."
+                .to_owned(),
+        );
+    }
+    steps
 }
 
 pub struct Requirements<'a> {

@@ -8,6 +8,7 @@ mod render;
 mod sql;
 mod types;
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Display};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use serde::Serialize;
 
 use self::postgres::Database;
 use self::query_file::{QueryFile, Route};
-use self::render::{MARKER, Settings, Typed};
+use self::render::{Login, MARKER, Settings, Typed};
 use self::types::{Enums, RustType};
 use super::add::{self, FileChange, declare_module, file_changes, relative, rust_path};
 use super::config::{Config, Installed};
@@ -31,9 +32,12 @@ use super::{Failure, Outcome, declare, dependencies, env_file};
 /// The registry module with the error type of the handlers.
 const ERROR_MODULE: &str = "query-error";
 
+const SALVO_VERSIONS: &str = ">=2.0.0-rc.3, <3";
+
 const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queries/users.toml`:
 
   [list_users]
+  summary = "Finds users by name, newest first"
   route = "GET /users"
   returns = "many"
   row = "User"
@@ -55,13 +59,17 @@ const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queri
   sql = "delete from users where id = :id"
 
 Keys:
-  sql      `:name` is a parameter, `:name?` one that may be left out and is then null.
-  returns  "one" (404 without a row) or "many". Leave it out when the SQL returns nothing.
+  sql      `:name` is a parameter, `:name?` one that may be left out and is then null. In a JSON body, null and
+           left out are the same, so `coalesce(:bio?, bio)` can change a value but not clear it.
+  returns  "one" (404 without a row) or "many". Leave it out when the SQL returns no columns: the route then
+           answers 204, or 404 when it has a parameter in the path and no row matched.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
+  summary  What it does, for the function and the API docs.
   row      Name of the row struct. Queries in one file that return the same columns can share it.
-  params   Parameters that the client must not choose: "login" is the id of the user who is logged
-           in, "uuidv7" a new id.
+  params   Only with a route: parameters that the client must not choose. "login" is the id of the user who
+           is logged in (401 without a login), "uuidv7" a new id. Use the first to limit a query to the
+           user's own rows, as in `where id = :id and user_id = :user_id`.
 
 Types come from the database in DATABASE_URL, which needs the current schema. Queries are prepared
 there but never executed. End a column alias with `!` or `?` to overrule whether it can be null, as in
@@ -166,6 +174,7 @@ pub fn run(args: &Args) -> Result<Report> {
         } else {
             None
         },
+        ambiguous: ambiguous_schemas(&typed, &enums),
     };
 
     let output = package.directory().join(&config.generate.output);
@@ -182,10 +191,12 @@ pub fn run(args: &Args) -> Result<Report> {
     let parent = output.parent().unwrap_or(&output);
     let module = rust_path(package, parent, &name)?;
     if declare_output(&mut plan, package, parent, &name)? && has_routes {
-        next.push(format!(
-            "Mount the routes with `.push({module}::router(pool))`, where `pool` is a `sqlx::PgPool`. \
-             The tables have to exist, `salvo generate` does not run migrations.",
-        ));
+        for step in add::setup_steps(package, true, true) {
+            if !next.contains(&step) {
+                next.push(step);
+            }
+        }
+        next.extend(mounting_steps(&module, &settings));
     }
 
     let changes = file_changes(&plan, &root);
@@ -220,6 +231,38 @@ pub fn run(args: &Args) -> Result<Report> {
         dependencies: added,
         next,
     })
+}
+
+fn mounting_steps(module: &str, settings: &Settings) -> [String; 3] {
+    let bearer = settings.login.as_ref().is_some_and(|login| login.bearer);
+    let (scheme, imports) = if bearer {
+        (
+            ".add_security_scheme(\"bearer\", SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)))",
+            " `SecurityScheme` is in `salvo::oapi`, `Http` and `HttpAuthScheme` in `salvo::oapi::security`.",
+        )
+    } else {
+        ("", "")
+    };
+    [
+        format!(
+            "Mount the routes with `.push({module}::router(pool))`, after \
+             `let pool = sqlx::PgPool::connect(&std::env::var(\"DATABASE_URL\")?).await?;`. \
+             The tables have to exist, `salvo generate` does not run migrations."
+        ),
+        format!(
+            "Handlers of your own can call the functions in `{module}` and return `{}::QueryError` too. They get the \
+             pool with `depot.get_typed::<sqlx::PgPool>()` behind `.hoop(affix_state::inject(pool.clone()))`.",
+            settings
+                .error_module
+                .as_deref()
+                .unwrap_or("crate::query_error")
+        ),
+        format!(
+            "To serve API docs for the finished `router`, build `let doc = OpenApi::new(\"My API\", \"1.0.0\"){scheme}\
+             .merge_router(&router);` and add `.push(doc.into_router(\"/openapi.json\"))\
+             .push(SwaggerUi::new(\"/openapi.json\").into_router(\"/docs\"))`.{imports}"
+        ),
+    ]
 }
 
 fn invalid(problems: &[String]) -> anyhow::Error {
@@ -343,18 +386,28 @@ async fn describe<'a>(
     }
 }
 
+/// Names in the API docs that need the name of their file to tell them apart.
+fn ambiguous_schemas(typed: &[Vec<Typed>], enums: &Enums) -> BTreeSet<String> {
+    let mut seen: BTreeSet<String> = enums.keys().cloned().collect();
+    let names = typed.iter().flat_map(|queries| render::schemas(queries));
+    names.filter(|name| !seen.insert(name.clone())).collect()
+}
+
 /// The function that returns the id of the user who is logged in.
-fn login(root: &Path, config: &Config, package: &Package) -> Result<String> {
-    if let Some(login) = &config.generate.login {
-        return Ok(login.clone());
+fn login(root: &Path, config: &Config, package: &Package) -> Result<Login> {
+    if let Some(function) = &config.generate.login {
+        return Ok(Login {
+            function: function.clone(),
+            bearer: false,
+        });
     }
     if let Some(installed) = config.modules.get("jwt-auth") {
         let source = std::fs::read_to_string(root.join(&installed.path)).unwrap_or_default();
         if source.contains("fn user_id") {
-            return Ok(format!(
-                "{}::user_id",
-                module_path(root, package, installed)?
-            ));
+            return Ok(Login {
+                function: format!("{}::user_id", module_path(root, package, installed)?),
+                bearer: true,
+            });
         }
         return Err(Failure::error(
             "NO_LOGIN",
@@ -386,7 +439,7 @@ fn render(
     let mut problems = Vec::new();
     let mut modules = Vec::new();
     for (file, queries) in files.iter().zip(typed) {
-        modules.push((file, file.queries.iter().any(|query| query.route.is_some())));
+        modules.push((file, queries.as_slice()));
         match render::query_file(file, queries, settings) {
             Ok(text) => code.push((format!("{}.rs", file.name), text)),
             Err(found) => problems.extend(found),
@@ -527,13 +580,23 @@ fn require_crates<'a>(
         ("sqlx", "0.9", ">=0.8, <0.10", sqlx),
         ("serde", "1", "^1", vec!["derive"]),
     ];
+    // Salvo describes these types in the API docs only with features of its own crate for them. The
+    // version has to be the one that the project's Salvo brings along.
+    let mut documented = Vec::new();
+    documented.extend(uuid.then_some("uuid"));
+    documented.extend(time.then_some("chrono"));
+    documented.extend(decimal.then_some("decimal"));
+    let found = package
+        .dependency("salvo")
+        .map(|salvo| salvo.req.to_string());
+    let salvo = found.as_deref().filter(|version| *version != "*");
+    let salvo = salvo.map_or("2.0.0-rc.3", |version| version.trim_start_matches('^'));
     if has_routes {
-        wanted.push((
-            "salvo",
-            "2.0.0-rc.3",
-            ">=2.0.0-rc.1, <3",
-            vec!["affix-state"],
-        ));
+        let features = vec!["affix-state", "oapi"];
+        wanted.push(("salvo", "2.0.0-rc.3", SALVO_VERSIONS, features));
+        if !documented.is_empty() {
+            wanted.push(("salvo-oapi", salvo, SALVO_VERSIONS, documented));
+        }
     }
     if uuid {
         wanted.push(("uuid", "1", "^1", vec!["serde", "v7"]));

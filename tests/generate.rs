@@ -37,6 +37,7 @@ create table orders (
     amount numeric(12, 2) not null,
     note jsonb,
     due date,
+    at time,
     roles user_role[] not null default '{}',
     "type" text not null default 'normal',
     nick citext,
@@ -47,6 +48,10 @@ create table orders (
 
 const USERS: &str = r#"
 [list_users]
+summary = """
+Finds users by name
+
+Without a name it returns everyone."""
 route = "GET /users"
 returns = "many"
 row = "User"
@@ -100,9 +105,9 @@ returns = "one"
 row = "Order"
 params.user_id = "login"
 sql = '''
-insert into orders (user_id, amount, note, due, roles, "type")
-values (:user_id, :amount, :note?, :due?, :roles, :type)
-returning id, user_id, amount, note, due, roles, "type", created_at
+insert into orders (user_id, amount, note, due, at, roles, "type")
+values (:user_id, :amount, :note?, :due?, :at?, :roles, :type)
+returning id, user_id, amount, note, due, at, roles, "type", created_at
 '''
 
 [my_orders]
@@ -111,8 +116,8 @@ returns = "many"
 row = "Order"
 params.user_id = "login"
 sql = '''
-select id, user_id, amount, note, due, roles, "type", created_at from orders
-where user_id = :user_id
+select id, user_id, amount, note, due, at, roles, "type", created_at from orders
+where user_id = :user_id and (:after?::time is null or at > :after)
 '''
 
 [total]
@@ -150,12 +155,56 @@ async fn main() {
 }
 "#;
 
-const APP_TESTS: &str = r#"use salvo::prelude::*;
+const APP_TESTS: &str = r##"use salvo::prelude::*;
 use salvo::test::{ResponseExt, TestClient};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::queries::{orders, users};
+
+#[tokio::test]
+async fn the_api_docs_match() {
+    let pool = PgPool::connect_lazy("postgres://localhost").unwrap();
+    let doc = OpenApi::new("Demo", "1.0.0");
+    let (doc, problems) = doc.merge_router_with_diagnostics(&crate::app(pool), "/");
+    assert!(problems.is_empty(), "{problems:?}");
+    let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+    let codes = |operation: &Value| -> Vec<String> {
+        operation["responses"].as_object().unwrap().keys().cloned().collect()
+    };
+
+    let list = &doc["paths"]["/users"]["get"];
+    assert_eq!(list["operationId"], "users_list_users");
+    assert_eq!(list["summary"], "Finds users by name");
+    assert_eq!(list["description"], "Without a name it returns everyone.");
+    assert_eq!(codes(list), ["200", "400", "500"]);
+    let user = json!({"$ref": "#/components/schemas/User"});
+    assert_eq!(
+        list["responses"]["200"]["content"]["application/json"]["schema"],
+        json!({"type": "array", "items": user})
+    );
+    let names: Vec<_> = list["parameters"].as_array().unwrap().iter().map(|item| &item["name"]).collect();
+    assert_eq!(names, ["keyword", "roles", "limit"]);
+    assert!(list["parameters"].as_array().unwrap().iter().all(|item| item["in"] == "query" && item["required"] == false));
+
+    let update = &doc["paths"]["/users/{id}"]["patch"];
+    assert_eq!(codes(update), ["204", "400", "404", "409", "413", "500"]);
+    assert_eq!(update["parameters"][0]["in"], "path");
+    assert_eq!(update["parameters"][0]["schema"]["format"], "uuid");
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(schemas["User"]["required"], json!(["id", "name", "role"]));
+    assert_eq!(schemas["UserRole"]["enum"], json!(["admin", "member", "read-only"]));
+
+    // The caller's id is not something to send.
+    let create = &doc["paths"]["/orders"]["post"];
+    assert_eq!(codes(create), ["200", "400", "401", "409", "413", "500"]);
+    let body = &schemas["CreateOrderBody"]["properties"];
+    assert_eq!(body.get("user_id"), None);
+    assert_eq!(body["at"]["type"], json!(["string", "null"]));
+    assert_eq!(body["due"]["format"], "date");
+    assert_eq!(schemas["Order"]["properties"]["created_at"]["format"], "date-time");
+    assert_eq!(schemas["Error"]["required"], json!(["error"]));
+}
 
 struct Api(Service);
 
@@ -227,7 +276,7 @@ async fn the_api_works() {
 
     // The order belongs to who is logged in, whatever the body says.
     let order = json!({
-        "user_id": bob_id, "amount": 12.5, "note": {"a": [1]}, "due": "2030-01-31",
+        "user_id": bob_id, "amount": 12.5, "note": {"a": [1]}, "due": "2030-01-31", "at": "09:30:00",
         "roles": ["admin", "read-only"], "type": "gift",
     });
     assert_eq!(api.send("POST", "/orders", "", order.clone()).await.0, 401);
@@ -239,7 +288,10 @@ async fn the_api_works() {
     assert_eq!(row["due"], "2030-01-31");
     assert_eq!(row["roles"], json!(["admin", "read-only"]));
     assert_eq!(row["type"], "gift");
+    assert_eq!(row["at"], "09:30:00");
     assert_eq!(api.get("/orders", id).await.1, json!([row]));
+    assert_eq!(api.get("/orders?after=09:00:00", id).await.1, json!([row]));
+    assert_eq!(api.get("/orders?after=10:00:00", id).await.1, json!([]));
     assert_eq!(api.get("/orders", bob_id).await.1, json!([]));
 
     // Update and delete.
@@ -269,7 +321,7 @@ async fn the_api_works() {
     let total = orders::total(&pool).await.unwrap().unwrap();
     assert_eq!((total.count, total.sum), (1, Some(total.sum_or_zero)));
 }
-"#;
+"##;
 
 fn demo(files: &[(&str, &str)]) -> TempDir {
     let root = project(&[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)]);
@@ -362,11 +414,9 @@ fn the_generated_api_works() {
     assert_eq!(report["status"], "generated");
     assert_eq!(report["module"], "crate::queries");
     assert_eq!(report["queries"][0]["route"], "POST /orders");
-    assert!(
-        report["next"]
-            .to_string()
-            .contains("crate::queries::router(pool)")
-    );
+    let next = report["next"].to_string();
+    assert!(next.contains("crate::queries::router(pool)"));
+    assert_eq!(next.matches("cargo add dotenvy").count(), 1, "{next}");
 
     write(root.path(), "src/tests.rs", APP_TESTS);
     let manifest = read(&root, "Cargo.toml");
@@ -375,7 +425,7 @@ fn the_generated_api_works() {
     // Warnings are errors in this project. The first run leaves out the tests, which use more of
     // the code.
     cargo(&root, &["check"], &url);
-    cargo(&root, &["test", "the_api_works"], &url);
+    cargo(&root, &["test", "the_api"], &url);
 
     // Nothing to do, not even after the project was formatted in its own style.
     assert_eq!(succeed(&root, &generate)["status"], "up_to_date");
