@@ -1,0 +1,85 @@
+//! `salvo.toml`: where modules go and which ones are installed.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use super::Failure;
+use super::plan::Plan;
+
+pub const FILE: &str = "salvo.toml";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Package that modules are added to.
+    #[serde(rename = "crate")]
+    pub package: String,
+    /// Directory for hoops, relative to that package.
+    pub hoops: String,
+    /// The error type handlers return, e.g. `crate::error::AppError`.
+    pub error: Option<String>,
+    /// The sqlx database: `postgres`, `mysql` or `sqlite`.
+    #[allow(
+        dead_code,
+        reason = "no module needs a database yet, but init records it"
+    )]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub modules: BTreeMap<String, Installed>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Installed {
+    /// Relative to `salvo.toml`.
+    pub path: String,
+    /// Registry directory, when the module did not come from this CLI.
+    pub from: Option<String>,
+}
+
+impl Config {
+    /// Finds `salvo.toml` in the current directory or above. Returns its directory too.
+    pub fn find() -> Result<(PathBuf, Self)> {
+        let start = std::env::current_dir()?;
+        let Some(root) = start.ancestors().find(|dir| dir.join(FILE).is_file()) else {
+            return Err(Failure::error(
+                "NOT_INITIALIZED",
+                "no salvo.toml here or in a parent directory, run `salvo init` first",
+            ));
+        };
+        let text = std::fs::read_to_string(root.join(FILE))?;
+        let config = toml_edit::de::from_str(&text)
+            .with_context(|| format!("cannot read {}", root.join(FILE).display()))?;
+        Ok((root.to_owned(), config))
+    }
+}
+
+/// Records an installed module, leaving the rest of the file as the user wrote it.
+pub fn record(plan: &mut Plan, root: &Path, name: &str, installed: &Installed) -> Result<()> {
+    let path = root.join(FILE);
+    let mut document: DocumentMut = plan.read(&path)?.unwrap_or_default().parse()?;
+    let modules = document.entry("modules").or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let mut entry = Table::new();
+    entry["path"] = value(&installed.path);
+    if let Some(from) = &installed.from {
+        entry["from"] = value(from);
+    }
+    modules
+        .as_table_mut()
+        .context("`modules` in salvo.toml must be a table")?
+        .insert(name, Item::Table(entry));
+    plan.write(path, document.to_string())
+}
+
+/// The module exactly as it was installed. `salvo diff` compares against it.
+pub fn original_path(root: &Path, name: &str) -> PathBuf {
+    root.join(".salvo").join(format!("{name}.rs"))
+}

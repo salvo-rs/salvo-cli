@@ -1,0 +1,270 @@
+use std::fmt::{self, Display};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+use super::config::{Config, Installed, original_path, record};
+use super::detect::{Package, Workspace};
+use super::init::slashes;
+use super::plan::Plan;
+use super::registry::{Kind, Module};
+use super::{Failure, declare, dependencies, env_file};
+
+#[derive(clap::Args, Debug)]
+pub struct Args {
+    /// Module to add, e.g. `jwt-auth`
+    name: String,
+    /// Install under another Rust module name, e.g. when the file already exists
+    #[arg(long = "as", value_name = "RUST_NAME")]
+    rename: Option<String>,
+    /// Take the module from this directory instead of the built-in registry
+    #[arg(long, value_name = "DIR")]
+    from: Option<PathBuf>,
+    /// Report what would change without writing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    name: String,
+    status: Status,
+    /// Where the source is, relative to `salvo.toml`.
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    module: Option<String>,
+    files: Vec<FileChange>,
+    dependencies: Vec<String>,
+    next: Vec<String>,
+}
+
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Added,
+    DryRun,
+    AlreadyInstalled,
+}
+
+#[derive(Serialize)]
+struct FileChange {
+    path: String,
+    action: &'static str,
+}
+
+pub fn run(args: &Args) -> Result<Report> {
+    let (root, config) = Config::find()?;
+    if let Some(installed) = config.modules.get(&args.name) {
+        return Ok(Report {
+            name: args.name.clone(),
+            status: Status::AlreadyInstalled,
+            path: installed.path.clone(),
+            module: None,
+            files: Vec::new(),
+            dependencies: Vec::new(),
+            next: vec![format!(
+                "See what changed since with `salvo diff {}`.",
+                args.name
+            )],
+        });
+    }
+
+    let Module { manifest, source } = Module::load(&args.name, args.from.as_deref())?;
+    let workspace = Workspace::load(&root)?;
+    let package = workspace.package(&config.package)?;
+    let rust_name = args.rename.as_ref().unwrap_or(&manifest.module);
+    if syn::parse_str::<syn::Ident>(rust_name).is_err() {
+        return Err(Failure::error(
+            "INVALID_NAME",
+            format!("`{rust_name}` is not a valid Rust module name"),
+        ));
+    }
+    let directory = package.directory().join(match manifest.kind {
+        Kind::Hoop => &config.hoops,
+    });
+    let target = directory.join(format!("{rust_name}.rs"));
+    if target.exists() || directory.join(rust_name).exists() {
+        return Err(Failure::error(
+            "FILE_EXISTS",
+            format!(
+                "{} already exists and was not added by salvo. Nothing was changed. \
+                 Pick another name with `--as`",
+                relative(&root, &target)
+            ),
+        ));
+    }
+
+    dependencies::check_versions(
+        package,
+        manifest
+            .dependencies
+            .iter()
+            .chain(&manifest.dev_dependencies),
+    )?;
+    let mut plan = Plan::default();
+    let mut added = Vec::new();
+    for (wanted, dev) in [
+        (&manifest.dependencies, false),
+        (&manifest.dev_dependencies, true),
+    ] {
+        for (name, wanted) in wanted {
+            added.extend(dependencies::require(
+                &mut plan, &workspace, package, name, wanted, dev,
+            )?);
+        }
+    }
+    plan.write(target.clone(), source.clone())?;
+    plan.write(original_path(&root, &args.name), source)?;
+    declare_module(&mut plan, package, &directory, rust_name)?;
+    let mut next = Vec::new();
+    for variable in &manifest.env {
+        if !env_file::add(&mut plan, &root, variable)? {
+            next.push(format!("Set {}. {}", variable.name, variable.help));
+        }
+    }
+    let from = match &args.from {
+        Some(from) => Some(registry_path(&root, from)?),
+        None => None,
+    };
+    let path = relative(&root, &target);
+    record(
+        &mut plan,
+        &root,
+        &args.name,
+        &Installed {
+            path: path.clone(),
+            from,
+        },
+    )?;
+
+    let module = rust_path(package, &directory, rust_name)?;
+    next.extend(manifest.next.iter().filter_map(|step| {
+        let step = match &config.error {
+            Some(error) => step.replace("{error}", error),
+            None if step.contains("{error}") => return None,
+            None => step.clone(),
+        };
+        Some(
+            step.replace("{module}", &module)
+                .replace("{crate}", &package.name)
+                .replace("{name}", rust_name),
+        )
+    }));
+    if !args.dry_run {
+        plan.apply()?;
+    }
+    Ok(Report {
+        name: args.name.clone(),
+        status: if args.dry_run {
+            Status::DryRun
+        } else {
+            Status::Added
+        },
+        path,
+        module: Some(module),
+        files: plan
+            .changes()
+            .map(|(path, is_new)| FileChange {
+                path: relative(&root, path),
+                action: if is_new { "create" } else { "edit" },
+            })
+            .collect(),
+        dependencies: added,
+        next,
+    })
+}
+
+/// Declares the module in the hoops directory, and that directory in the crate root if it is new.
+fn declare_module(plan: &mut Plan, package: &Package, directory: &Path, name: &str) -> Result<()> {
+    let candidates = [directory.join("mod.rs"), directory.with_extension("rs")];
+    let existing = candidates.iter().find(|path| path.is_file());
+    let file = existing.unwrap_or(&candidates[0]);
+    let source = plan.read(file)?.unwrap_or_default();
+    if declare::declares(&source, name)? {
+        return Err(Failure::error(
+            "FILE_EXISTS",
+            format!("{} already declares `mod {name}`", file.display()),
+        ));
+    }
+    plan.write(
+        file.clone(),
+        declare::insert(&source, &format!("pub mod {name};"))?,
+    )?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    let root_file = package.root_file()?;
+    let parent = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|_| directory.parent() == root_file.parent())
+        .with_context(|| {
+            format!(
+                "{} does not exist and is not directly inside the crate's source directory. \
+                 Create it with a mod.rs first",
+                directory.display()
+            )
+        })?;
+    let source = plan.read(root_file)?.unwrap_or_default();
+    if !declare::declares(&source, parent)? {
+        let visibility = if package.is_library() { "pub " } else { "" };
+        let declaration = format!("{visibility}mod {parent};");
+        plan.write(
+            root_file.to_owned(),
+            declare::insert(&source, &declaration)?,
+        )?;
+    }
+    Ok(())
+}
+
+fn rust_path(package: &Package, directory: &Path, name: &str) -> Result<String> {
+    let mut path = String::from("crate");
+    let inner = directory
+        .strip_prefix(package.source_directory()?)
+        .context("`hoops` in salvo.toml must be inside the crate's source directory")?;
+    for part in inner {
+        path.push_str("::");
+        path.push_str(&part.to_string_lossy());
+    }
+    Ok(format!("{path}::{name}"))
+}
+
+/// Relative to `salvo.toml` when the registry is inside the project, so that it works for everyone.
+fn registry_path(root: &Path, from: &Path) -> Result<String> {
+    let absolute = from
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", from.display()))?;
+    let root = root.canonicalize()?;
+    Ok(slashes(absolute.strip_prefix(&root).unwrap_or(&absolute)))
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    slashes(path.strip_prefix(root).unwrap_or(path))
+}
+
+impl Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headline = match self.status {
+            Status::Added => "Added",
+            Status::DryRun => "Would add",
+            Status::AlreadyInstalled => "Already installed:",
+        };
+        write!(f, "{headline} {} at {}", self.name, self.path)?;
+        for file in &self.files {
+            write!(f, "\n  {:<6}  {}", file.action, file.path)?;
+        }
+        if !self.dependencies.is_empty() {
+            write!(f, "\n  crates  {}", self.dependencies.join(", "))?;
+        }
+        write!(f, "\n\nNext:")?;
+        for (index, step) in self.next.iter().enumerate() {
+            write!(f, "\n  {}. {step}", index + 1)?;
+        }
+        Ok(())
+    }
+}

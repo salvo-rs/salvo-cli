@@ -85,6 +85,40 @@ salvo new project_name --lang=el
 salvo new project_name --lang=da
 ```
 
+## Add modules to an existing project
+
+`salvo add` copies a module's source into your project and wires it up. The code is yours to edit from then on.
+Modules target Salvo 2.0.
+
+```bash
+salvo init                       # once: detects your crate, hoops directory and error type, writes salvo.toml
+salvo add jwt-auth --dry-run     # shows every file that would change
+salvo add jwt-auth               # adds the source, crates, environment variables and `mod` lines
+salvo diff                       # what you changed, and what is new in the registry since you added it
+```
+
+| Module | What it does |
+| :-- | :-- |
+| `jwt-auth` | Signed bearer tokens: `issue`, a hoop that reads the caller, and a hoop that requires a login |
+
+`salvo add` ends with the steps only you can do, such as choosing which routes need a login. It never overwrites a
+file it did not create: if the name is taken, pick another with `--as`. When something does not fit, such as an
+unsupported Salvo version, it reports why and changes nothing.
+
+Commit `salvo.toml` and `.salvo/`. The latter keeps each module as it was installed, so that `salvo diff` can tell
+your changes from new ones.
+
+### For scripts and AI agents
+
+These three commands never prompt. With `--json` they print a single JSON document to stdout, including for errors:
+`{"error": {"code": "FILE_EXISTS", "message": "..."}}`. Exit codes: `0` done, `1` failed, `2` wrong arguments
+(explained on stderr, not as JSON), `3` run `salvo init` first, `4` a file is in the way.
+
+### Your own registry
+
+`salvo add <name> --from <dir>` takes modules from a directory, such as a checkout of a private repository. Each
+module is `<name>/module.toml` and `<name>/module.rs`. See [`registry/jwt-auth`](registry/jwt-auth) for an example.
+
 ### JWT signing keys
 
 `salvo new` generates an independent signing key in the project's Git-ignored

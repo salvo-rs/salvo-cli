@@ -1,0 +1,24 @@
+kind = "hoop"
+module = "jwt_auth"
+next = [
+    "Call `{module}::init()?` once at startup, before the server accepts requests.",
+    "Add `.hoop({module}::jwt_auth)` to the router above every route that may need the caller.",
+    "Add `.hoop({module}::require_auth)` to each router that needs a login, and read the caller there with `{module}::claims(depot)`.",
+    "After checking a password, return the token from `{module}::issue(user_id, lifetime)`.",
+    "To use `?` on its results in handlers that return `{error}`, add `impl From<{module}::AuthError> for {error}`.",
+    "Run `cargo test -p {crate} {name}`.",
+]
+
+[dependencies]
+jsonwebtoken = { version = "12", supports = "^12", features = ["aws_lc_rs"] }
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.2, <3" }
+serde = { version = "1", supports = "^1", features = ["derive"] }
+
+[dev-dependencies]
+salvo = { version = "2.0.0-rc.3", supports = ">=2.0.0-rc.2, <3", features = ["test"] }
+tokio = { version = "1", supports = "^1", features = ["macros", "rt"] }
+
+[[env]]
+name = "JWT_SECRET"
+help = "Signs login tokens. At least 32 characters, the same on every replica."
+secret = true
