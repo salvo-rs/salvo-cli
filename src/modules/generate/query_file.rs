@@ -1,19 +1,22 @@
 //! Reads `queries/*.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use toml_edit::DocumentMut;
 
-use super::sql::Sql;
+use super::sql::{Clauses, SORT, Sql};
+use super::types::{Limits, Number};
 
 pub struct QueryFile {
     /// `users` for `queries/users.toml`.
     pub name: String,
     /// Relative to `salvo.toml`.
     pub path: String,
+    /// For the router of the whole file, as Rust expressions.
+    pub hoops: Vec<String>,
     pub queries: Vec<Query>,
 }
 
@@ -31,7 +34,40 @@ pub struct Query {
     pub allow_private: Vec<String>,
     /// The route needs a login, also when the SQL does not ask who it is.
     pub login: bool,
+    /// For the route of this query, as Rust expressions.
+    pub hoops: Vec<String>,
+    /// What clients may send. `posts.title` for a field in a list.
+    pub checks: BTreeMap<String, Limits>,
+    /// Those of them that are, at least in part, from the settings.
+    pub default_checks: BTreeSet<String>,
+    /// Columns that the client can sort by. The first is the default.
+    pub sort: Vec<SortKey>,
+    pub page: Page,
     pub sql: Sql,
+    /// The SQL without order and limit, for the number of all rows. Only with pages.
+    pub count: Option<Sql>,
+}
+
+/// `-created_at`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+    pub column: String,
+    pub descending: bool,
+}
+
+/// How many rows are on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Page {
+    /// Unless the client says how many.
+    pub size: i64,
+    pub max: i64,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self { size: 20, max: 100 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -39,6 +75,8 @@ pub struct Query {
 pub enum Returns {
     One,
     Many,
+    /// Some of the rows, and how many there are in all.
+    Page,
     /// How many rows changed.
     Count,
 }
@@ -53,6 +91,15 @@ pub enum Source {
     Uuidv7,
     /// Only says that the setting for all queries does not apply here.
     Client,
+    /// `limit` or `offset`, from the number and the size of the page.
+    Page,
+}
+
+/// Settings for all queries.
+#[derive(Default)]
+pub struct Defaults {
+    pub sources: BTreeMap<String, Source>,
+    pub checks: BTreeMap<String, Limits>,
 }
 
 impl Source {
@@ -77,7 +124,10 @@ impl Source {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "expected a query such as `[list_users]`. Before the first one there can only be `hoops`"
+)]
 struct Entry {
     summary: Option<String>,
     route: Option<String>,
@@ -89,7 +139,25 @@ struct Entry {
     allow_private: Vec<String>,
     #[serde(default)]
     login: bool,
+    #[serde(default)]
+    hoops: Vec<String>,
+    #[serde(default)]
+    check: BTreeMap<String, BTreeMap<String, Check>>,
+    #[serde(default)]
+    sort: Vec<String>,
+    page: Option<Page>,
     sql: String,
+}
+
+/// `check.title = { max = 200 }`, or `check.posts.title = { max = 200 }` for a field in a list.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a number, or limits like `{ min = 1, max = 200 }` for a field of a list"
+)]
+enum Check {
+    Limit(Number),
+    Field(Limits),
 }
 
 #[derive(Deserialize)]
@@ -272,6 +340,7 @@ impl QueryFile {
         let mut file = Self {
             name: stem.into_owned(),
             path: shown,
+            hoops: Vec::new(),
             queries: Vec::new(),
         };
         if !is_snake_case(&file.name) {
@@ -287,9 +356,24 @@ impl QueryFile {
     }
 
     fn parse(&mut self, source: &str, problems: &mut Vec<String>) -> Result<()> {
-        let mut entries: BTreeMap<String, Entry> = toml_edit::de::from_str(source)?;
         // The document keeps the order of the file, the map does not.
-        let document: DocumentMut = source.parse()?;
+        let mut document: DocumentMut = source.parse()?;
+        // It can also be a query with this name.
+        let has_hoops = document.get("hoops").is_some_and(|item| item.is_value());
+        if let Some(hoops) = has_hoops.then(|| document.remove("hoops")).flatten() {
+            let hoops = toml_edit::de::from_str::<BTreeMap<String, Vec<String>>>(&format!(
+                "hoops = {hoops}"
+            ))
+            .context("hoops")?;
+            self.hoops = hoops.into_values().flatten().collect();
+            check_hoops(&self.hoops)?;
+        }
+        // From the text if possible, because then errors show the line.
+        let mut entries: BTreeMap<String, Entry> = if self.hoops.is_empty() {
+            toml_edit::de::from_str(source)?
+        } else {
+            toml_edit::de::from_document(document.clone())?
+        };
         for (name, _) in document.iter() {
             let Some(entry) = entries.remove(name) else {
                 continue;
@@ -318,8 +402,14 @@ impl Query {
             bail!("row becomes a Rust struct, use a name like `User`");
         }
         let route = entry.route.as_deref().map(Route::parse).transpose()?;
-        let sql = Sql::parse(&entry.sql)?;
+        let sort = sort_keys(&entry.sort)?;
+        let is_page = entry.returns == Some(Returns::Page);
+        let (sql, count) = read_sql(&entry.sql, !sort.is_empty(), is_page)?;
         let mut sources = BTreeMap::new();
+        if is_page {
+            sources.insert("limit".to_owned(), Source::Page);
+            sources.insert("offset".to_owned(), Source::Page);
+        }
         for (name, setting) in entry.params {
             let settings = match setting {
                 Setting::Value(source) => vec![(name, source)],
@@ -333,6 +423,38 @@ impl Query {
                 sources.insert(name, source);
             }
         }
+        let mut checks = BTreeMap::new();
+        for (name, parts) in entry.check {
+            let mut limits = Limits::default();
+            let is_off = parts.is_empty();
+            for (part, check) in parts {
+                match (part.as_str(), check) {
+                    ("min", Check::Limit(number)) => limits.min = Some(number),
+                    ("max", Check::Limit(number)) => limits.max = Some(number),
+                    (_, Check::Limit(_)) => {
+                        bail!("check.{name}: there is `min` and `max`, but no `{part}`")
+                    }
+                    (_, Check::Field(limits)) => {
+                        checks.insert(format!("{name}.{part}"), limits);
+                    }
+                }
+            }
+            // `check.posts.title` says nothing about the list itself.
+            if is_off || !limits.is_none() {
+                checks.insert(name, limits);
+            }
+        }
+        check_hoops(&entry.hoops)?;
+        let page = entry.page.unwrap_or_default();
+        if entry.page.is_some() && !is_page {
+            bail!("page only applies to `returns = \"page\"`");
+        }
+        if page.size < 1 || page.size > page.max {
+            bail!(
+                "page.size has to be at least 1 and at most page.max, which is {}",
+                page.max
+            );
+        }
         let query = Self {
             name: name.to_owned(),
             route,
@@ -342,7 +464,13 @@ impl Query {
             sources,
             allow_private: entry.allow_private,
             login: entry.login,
+            hoops: entry.hoops,
+            checks,
+            default_checks: BTreeSet::new(),
+            sort,
+            page,
             sql,
+            count,
         };
         query.check()?;
         Ok(query)
@@ -350,7 +478,32 @@ impl Query {
 
     fn check(&self) -> Result<()> {
         let find = |name: &str| self.sql.params.iter().find(|param| param.name == name);
-        for (name, source) in &self.sources {
+        let is_reserved = |name: &str| match name {
+            "sort" => !self.sort.is_empty(),
+            "page" | "size" => self.returns == Some(Returns::Page),
+            _ => false,
+        };
+        if let Some(param) = self
+            .sql
+            .params
+            .iter()
+            .find(|param| is_reserved(&param.name))
+        {
+            bail!(
+                "`:{0}` is in the SQL, but the client already sends `{0}` for {1}. Give the parameter another name",
+                param.name,
+                if param.name == "sort" {
+                    "the order"
+                } else {
+                    "the page"
+                }
+            );
+        }
+        for (name, source) in self
+            .sources
+            .iter()
+            .filter(|(_, source)| **source != Source::Page)
+        {
             let Some((list, field)) = name.split_once('.') else {
                 match find(name) {
                     None => bail!("params.{name} is not used in the SQL as `:{name}`"),
@@ -380,10 +533,19 @@ impl Query {
                 list.name
             );
         }
-        if self.route.is_none() && self.login {
-            bail!("login only applies to a query with a route");
+        self.check_limits()?;
+        if self.route.is_none() {
+            for (key, is_used) in [
+                ("login", self.login),
+                ("hoops", !self.hoops.is_empty()),
+                ("check", !self.checks.is_empty()),
+            ] {
+                if is_used {
+                    bail!("{key} only applies to a query with a route");
+                }
+            }
         }
-        if self.route.is_none() && !self.sources.is_empty() {
+        if self.route.is_none() && self.sources.values().any(|source| *source != Source::Page) {
             bail!(
                 "params only applies to a query with a route, others get every value from the caller"
             );
@@ -418,8 +580,88 @@ impl Query {
         Ok(())
     }
 
+    /// Whether every check is about something that the client sends.
+    fn check_limits(&self) -> Result<()> {
+        for name in self.checks.keys() {
+            let (list, field) = match name.split_once('.') {
+                Some((list, field)) => (list, Some(field)),
+                None => (name.as_str(), None),
+            };
+            let param = self.sql.params.iter().find(|param| param.name == list);
+            let param = param.filter(|param| {
+                field.is_none_or(|name| param.fields.iter().any(|field| field.name == name))
+            });
+            let sent = |name: &str| {
+                self.sources
+                    .get(name)
+                    .is_none_or(|source| *source == Source::Client)
+            };
+            match (param, field) {
+                (None, None) => bail!("check.{name} is not used in the SQL as `:{name}`"),
+                (None, Some(field)) => {
+                    bail!("check.{name}: the SQL has no list `:{list}` with a field `{field}`")
+                }
+                _ if self.is_in_path(name) => {
+                    bail!(
+                        "check.{name}: `{name}` is in the path, where a wrong value finds nothing"
+                    )
+                }
+                _ if !sent(name) => bail!("check.{name}: the client does not send `{name}`"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Applies the settings for all queries. Without a route the caller gives every value.
-    pub fn apply(&mut self, defaults: &BTreeMap<String, Source>) -> Result<()> {
+    pub fn apply(&mut self, defaults: &Defaults) -> Result<()> {
+        self.apply_sources(&defaults.sources)?;
+        // Again, now that it is clear what else the client does not send.
+        self.check_limits()?;
+        if self.route.as_ref().is_none_or(|route| !route.has_body()) {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for param in &self.sql.params {
+            let fields = param
+                .fields
+                .iter()
+                .map(|field| format!("{}.{}", param.name, field.name));
+            names.extend(fields);
+            if !self.is_in_path(&param.name) {
+                names.push(param.name.clone());
+            }
+        }
+        for name in names {
+            let last = name.rsplit('.').next().unwrap_or(&name);
+            let default = defaults.checks.iter();
+            let mut default = default.filter(|(other, _)| other.eq_ignore_ascii_case(last));
+            let Some((_, limits)) = default.next() else {
+                continue;
+            };
+            let is_sent = self
+                .sources
+                .get(&name)
+                .is_none_or(|source| *source == Source::Client);
+            let own = self.checks.get(&name).copied();
+            // `check.title = {}` turns it off.
+            if !is_sent || own.is_some_and(Limits::is_none) {
+                continue;
+            }
+            let own = own.unwrap_or_default();
+            let both = Limits {
+                min: own.min.or(limits.min),
+                max: own.max.or(limits.max),
+            };
+            if both != own {
+                self.checks.insert(name.clone(), both);
+                self.default_checks.insert(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_sources(&mut self, defaults: &BTreeMap<String, Source>) -> Result<()> {
         // Someone who writes `:USER_ID` means the same.
         let default = |name: &str| {
             let mut defaults = defaults.iter();
@@ -484,8 +726,105 @@ impl Query {
     }
 }
 
+fn sort_keys(names: &[String]) -> Result<Vec<SortKey>> {
+    let mut keys: Vec<SortKey> = Vec::new();
+    for name in names {
+        let column = name.strip_prefix('-').unwrap_or(name);
+        if keys.iter().any(|key| key.column == column) {
+            bail!("sort has `{column}` twice, but clients can always turn the order around");
+        }
+        keys.push(SortKey {
+            column: column.to_owned(),
+            descending: name.starts_with('-'),
+        });
+    }
+    Ok(keys)
+}
+
+/// The SQL with a place for the order and with a limit, and the one that counts all rows.
+fn read_sql(source: &str, is_sorted: bool, is_page: bool) -> Result<(Sql, Option<Sql>)> {
+    if !is_sorted && !is_page {
+        return Ok((Sql::parse(source)?, None));
+    }
+    let clauses = Clauses::find(source)?;
+    let source = source[..clauses.end.unwrap_or(source.len())].trim_end();
+    let key = if is_sorted {
+        "sort"
+    } else {
+        "`returns = \"page\"`"
+    };
+    if clauses.returning.is_some() {
+        bail!("{key} is for `select`");
+    }
+    if is_sorted && clauses.order.is_some() {
+        bail!("sort writes the `order by`, so remove it from the SQL");
+    }
+    if is_page && clauses.limit.is_some() {
+        bail!("`returns = \"page\"` adds `limit` and `offset`, so remove them from the SQL");
+    }
+    if is_page && !is_sorted && clauses.order.is_none() {
+        bail!(
+            "without an order, rows can be on two pages or on none. Add `sort = [\"-id\"]`, or an `order by` that \
+             ends with something unique"
+        );
+    }
+    let limit = [clauses.limit, clauses.lock].into_iter().flatten().min();
+    let end = limit.unwrap_or(source.len());
+    let (before, after) = source.split_at(end);
+    let mut text = source.to_owned();
+    if is_sorted {
+        text = format!("{}\n{SORT}", before.trim_end());
+        if !after.is_empty() {
+            text = format!("{text}\n{after}");
+        }
+    }
+    if !is_page {
+        return Ok((Sql::parse(&text)?, None));
+    }
+    let own = Sql::parse(source)?;
+    if let Some(param) = own
+        .params
+        .iter()
+        .find(|param| ["limit", "offset"].contains(&param.name.as_str()))
+    {
+        bail!(
+            "`returns = \"page\"` has a `:{}` of its own, give yours another name",
+            param.name
+        );
+    }
+    text.push_str("\nlimit :limit offset :offset");
+    let sql = Sql::parse(&text)?;
+    let start = clauses.order.or(clauses.lock).unwrap_or(source.len());
+    let count = Sql::parse(source[..start].trim_end())?.for_counting(&sql);
+    Ok((sql, Some(count)))
+}
+
+/// Paths and calls, which work wherever the generated code is.
+fn check_hoops(hoops: &[String]) -> Result<()> {
+    for hoop in hoops {
+        let is_path = |expression: &syn::Expr| match expression {
+            syn::Expr::Path(path) => path.path.segments.len() > 1,
+            _ => false,
+        };
+        let is_fine = match syn::parse_str::<syn::Expr>(hoop) {
+            Ok(syn::Expr::Call(call)) => is_path(&call.func),
+            Ok(expression) => is_path(&expression),
+            Err(_) => false,
+        };
+        // A comment would hide what comes after it.
+        let is_whole = syn::parse_str::<syn::Expr>(&format!("f({hoop})")).is_ok();
+        if !is_fine || !is_whole {
+            bail!(
+                "hoops: {hoop:?} is not a path like \"crate::auth::require_admin\" or a call like \
+                 \"crate::hoops::rate_limit::per_minute(60)\""
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Also rules out Rust keywords.
-fn is_snake_case(name: &str) -> bool {
+pub fn is_snake_case(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .chars()
@@ -501,6 +840,7 @@ mod tests {
         let mut file = QueryFile {
             name: "users".into(),
             path: "queries/users.toml".into(),
+            hoops: Vec::new(),
             queries: Vec::new(),
         };
         let mut problems = Vec::new();
@@ -562,7 +902,10 @@ mod tests {
 
     #[test]
     fn settings_for_all_queries_can_be_overruled_but_not_forgotten() {
-        let defaults = BTreeMap::from([("user_id".to_owned(), Source::Login)]);
+        let defaults = Defaults {
+            sources: BTreeMap::from([("user_id".to_owned(), Source::Login)]),
+            ..Defaults::default()
+        };
         let sources = |entry: &str| {
             let mut entries: BTreeMap<String, Entry> = toml_edit::de::from_str(entry).unwrap();
             let mut query = Query::new("a", entries.remove("a").unwrap()).unwrap();

@@ -11,21 +11,35 @@ use super::nullable::{Hint, hints, hints_inside, parse};
 use super::postgres::{Database, Description, Problem, ResultColumn};
 use super::private::Rules;
 use super::query_file::{Query, Returns, Source};
-use super::sql::{Nested, Param, Placeholder, Sql, Style};
+use super::sql::{Nested, Param, Placeholder, SORT, Sql, Style};
 use super::trace;
 use super::types::{
-    Enums, Field, Presence, RustType, Struct, is_array, pascal_case, rust_name, singular,
+    Enums, Field, Limits, Presence, RustType, Struct, is_array, pascal_case, rust_name, singular,
 };
 
 /// A query and what the database says about it.
 pub struct Typed<'a> {
     pub query: &'a Query,
-    /// The SQL for Postgres.
+    /// The SQL for Postgres. With `SORT` in it if there are orders.
     pub text: String,
+    /// What the client can sort by, starting with the default.
+    pub orders: Vec<Order>,
+    /// Counts the rows on all pages.
+    pub count: Option<String>,
     /// One for each parameter of the query.
     pub params: Vec<Field>,
     /// What is in a row.
     pub columns: Vec<Field>,
+}
+
+/// One way to sort.
+pub struct Order {
+    /// What the client sends: `title` or `-title`.
+    pub label: String,
+    /// In the enum: `Title` or `TitleDesc`.
+    pub variant: String,
+    /// `order by "title"`
+    pub sql: String,
 }
 
 /// A function of Postgres takes no more arguments, and each column needs two.
@@ -38,14 +52,20 @@ impl<'a> Typed<'a> {
         rules: &Rules,
         enums: &mut Enums,
     ) -> Result<Self, Problem> {
+        if !query.sort.is_empty() && !matches!(query.returns, Some(Returns::Many | Returns::Page)) {
+            return Err(Problem::Query(
+                "sort is for `returns = \"many\"` and `returns = \"page\"`".into(),
+            ));
+        }
         let sql = &query.sql;
         let mut text = sql.render(&Style {
             list: None,
             nested: &|_, rows| format!("(select null::json from ({rows}) x)"),
         });
-        let mut found = database.describe(sql, &text).await?;
+        let mut found = database.describe(sql, &text.replace(SORT, "")).await?;
         let types = std::mem::take(&mut found.params);
-        let params = params(query, &types, enums)?;
+        let mut params = params(query, &types, enums)?;
+        set_limits(query, &mut params)?;
 
         let table = |param: usize, alias: &str| list_table(sql, &types, param, alias);
         let mut lists = Vec::new();
@@ -67,14 +87,29 @@ impl<'a> Typed<'a> {
                     )
                 },
             });
-            found = database.describe(sql, &text).await?;
+            found = database.describe(sql, &text.replace(SORT, "")).await?;
         }
 
-        let hidden = rules.check(query, &text, &found)?;
+        let hidden = rules.check(query, &text.replace(SORT, ""), &found)?;
         let leaves = leaves(sql, &table, &found, &hidden, enums)?;
+        let orders = orders(query, &leaves)?;
+        for order in orders.iter().filter(|order| !order.label.starts_with('-')) {
+            let text = text.replace(SORT, &order.sql);
+            let problem = |problem| match problem {
+                Problem::Query(text) => Problem::Query(format!("sort `{}`: {text}", order.label)),
+                Problem::Database(_) => problem,
+            };
+            database.describe(sql, &text).await.map_err(problem)?;
+        }
+        let count = match &query.count {
+            Some(count) => Some(count_text(count, sql, &types, database).await?),
+            None => None,
+        };
         let typed = Self {
             query,
             text,
+            orders,
+            count,
             params,
             columns: fields(&row_name(query), &all(&leaves), &lists, 0, false)?,
         };
@@ -85,7 +120,10 @@ impl<'a> Typed<'a> {
     fn check(&self) -> Result<(), String> {
         match (self.query.returns, self.columns.is_empty()) {
             (None, false) => {
-                return Err("the SQL returns columns, set `returns` to \"one\" or \"many\"".into());
+                return Err(
+                    "the SQL returns columns, set `returns` to \"one\", \"many\" or \"page\""
+                        .into(),
+                );
             }
             (Some(Returns::Count), false) => {
                 return Err(
@@ -94,7 +132,7 @@ impl<'a> Typed<'a> {
                         .into(),
                 );
             }
-            (Some(Returns::One | Returns::Many), true) => {
+            (Some(Returns::One | Returns::Many | Returns::Page), true) => {
                 return Err(
                     "the SQL returns no columns, remove `returns` or set it to \"count\"".into(),
                 );
@@ -161,7 +199,9 @@ impl<'a> Typed<'a> {
 
     /// Whether the query function takes a struct instead of a single value.
     pub fn takes_struct(&self) -> bool {
-        self.params.len() > 1 || self.params.iter().any(|field| field.clearable)
+        self.params.len() > 1
+            || !self.orders.is_empty()
+            || self.params.iter().any(|field| field.clearable)
     }
 
     /// Every type in the code for this query, apart from its own structs.
@@ -184,6 +224,123 @@ impl<'a> Typed<'a> {
     pub fn row_name(&self) -> String {
         row_name(self.query)
     }
+}
+
+/// The limits from the query file, for the parameters that have them.
+fn set_limits(query: &Query, params: &mut [Field]) -> Result<(), String> {
+    let set = |name: &str, field: &mut Field| {
+        let Some(limits) = query.checks.get(name) else {
+            return Ok(());
+        };
+        field.limits = *limits;
+        if limits.is_none() {
+            return Ok(());
+        }
+        limits.check(&field.ty).map_err(|problem| {
+            let mut text = format!("check.{name}: {problem}");
+            if query.default_checks.contains(name) {
+                text.push_str(&format!(
+                    ". This is from [generate.check] in salvo.toml, and `check.{name} = {{}}` turns it off here"
+                ));
+            }
+            text
+        })
+    };
+    for (param, field) in query.sql.params.iter().zip(params) {
+        set(&param.name, field)?;
+        let RustType::Vec(item) = &mut field.ty else {
+            continue;
+        };
+        if let RustType::Struct(object) = &mut **item {
+            for (param_field, field) in param.fields.iter().zip(&mut object.fields) {
+                set(&format!("{}.{}", param.name, param_field.name), field)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two for each column that the client can sort by.
+fn orders(query: &Query, leaves: &[Leaf]) -> Result<Vec<Order>, String> {
+    let mut parts = Vec::new();
+    for key in &query.sort {
+        let shown = |leaf: &&Leaf| shown(&leaf.column) == key.column;
+        let leaf = leaves.iter().find(shown).ok_or_else(|| {
+            format!(
+                "sort has `{}`, but the SQL returns no column with this name",
+                key.column
+            )
+        })?;
+        if let Content::Rows(_) = leaf.content {
+            return Err(format!(
+                "sort has `{}`, but that is a list of rows",
+                key.column
+            ));
+        }
+        let name = leaf.column.replace('"', "\"\"");
+        // Postgres would put null first in descending order.
+        let last = if leaf.is_optional(false) {
+            " nulls last"
+        } else {
+            ""
+        };
+        parts.push((key, format!("\"{name}\""), last));
+    }
+    let Some((default, default_name, default_last)) = parts.first() else {
+        return Ok(Vec::new());
+    };
+    let mut orders: Vec<Order> = Vec::new();
+    for (key, name, last) in &parts {
+        for descending in [key.descending, !key.descending] {
+            let (minus, suffix, direction, last, default_last) = if descending {
+                ("-", "Desc", " desc", *last, *default_last)
+            } else {
+                ("", "", "", "", "")
+            };
+            let mut sql = format!("order by {name}{direction}{last}");
+            if key != default {
+                // In the same direction, so that one index on both columns serves both ways.
+                sql.push_str(&format!(", {default_name}{direction}{default_last}"));
+            }
+            let variant = format!("{}{suffix}", pascal_case(&key.column));
+            if rust_name(&variant).as_ref() != Some(&variant)
+                || orders.iter().any(|order| order.variant == variant)
+            {
+                return Err(format!(
+                    "sort: `{}` cannot become a Rust name of its own, rename the column with `as`",
+                    key.column
+                ));
+            }
+            orders.push(Order {
+                label: format!("{minus}{}", key.column),
+                variant,
+                sql,
+            });
+        }
+    }
+    Ok(orders)
+}
+
+/// The query for the number of rows on all pages. The types are those of `sql`.
+async fn count_text(
+    count: &Sql,
+    sql: &Sql,
+    types: &[PgTypeInfo],
+    database: &mut Database,
+) -> Result<String, Problem> {
+    let types: Vec<_> = count
+        .placeholders
+        .iter()
+        .filter_map(|wanted| type_of(sql, types, *wanted).cloned())
+        .collect();
+    let table = |param: usize, alias: &str| list_table(count, &types, param, alias);
+    let rows = count.render(&Style {
+        list: Some(&table),
+        nested: &|_, _| "null".into(),
+    });
+    let text = format!("select count(*) from (\n{rows}\n) as every_row");
+    database.describe(count, &text).await?;
+    Ok(text)
 }
 
 /// Also how the names of the structs in it start: `PostAuthor` is in `Post`.
@@ -250,6 +407,7 @@ fn params(query: &Query, types: &[PgTypeInfo], enums: &mut Enums) -> Result<Vec<
             optional: false,
             clearable: false,
             hidden: false,
+            limits: Limits::default(),
         });
     }
     Ok(params)
@@ -272,6 +430,7 @@ fn param_field(
         optional: param.optional,
         clearable: param.clearable,
         hidden: false,
+        limits: Limits::default(),
     })
 }
 
@@ -437,7 +596,7 @@ fn leaves(
         list: Some(table),
         nested: &|_, _| "null::json".into(),
     });
-    let hints = hints(&text, found.columns.len());
+    let hints = hints(&text.replace(SORT, ""), found.columns.len());
     let rows = |name: &str| {
         let mut lists = sql.nested.iter();
         lists.position(|list| list.parent.is_none() && list.name == name)
@@ -501,6 +660,7 @@ async fn rows_in_lists(
             columns.join(", ")
         },
     });
+    let text = text.replace(SORT, "");
     let found = database.describe(sql, &text).await?;
     let private = rules.private_columns(&text, &found);
     let traced = parse(&text).and_then(|statement| trace::results(&statement, rules));
@@ -637,6 +797,7 @@ fn fields(
             optional: leaf.is_optional(is_matched),
             clearable: false,
             hidden: leaf.hidden,
+            limits: Limits::default(),
         };
         let plain = name.trim_start_matches("r#");
         if is_object {

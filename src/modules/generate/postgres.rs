@@ -9,7 +9,7 @@ use sqlx::postgres::{PgConnection, PgDatabaseError, PgErrorPosition, PgStatement
 use sqlx::{AssertSqlSafe, Column, Connection, Either, Executor, SqlSafeStr, Statement};
 
 use super::super::Failure;
-use super::sql::Sql;
+use super::sql::{SORT, Sql};
 
 /// Why there is no answer.
 pub enum Problem {
@@ -56,6 +56,35 @@ pub struct Table {
     pub is_visible: bool,
     /// Their names, and whether they are `not null`.
     pub columns: Vec<(String, bool)>,
+}
+
+/// What a query file for a table needs to know.
+pub struct TableInfo {
+    /// Without the schema.
+    pub name: String,
+    /// As the SQL needs it: with quotes and the schema if they are necessary.
+    pub sql_name: String,
+    pub columns: Vec<ColumnInfo>,
+}
+
+pub struct ColumnInfo {
+    pub name: String,
+    /// With quotes if they are necessary.
+    pub sql_name: String,
+    pub info: PgTypeInfo,
+    pub not_null: bool,
+    /// Also when it counts up by itself.
+    pub has_default: bool,
+    /// The expression, if there is one that a query can use too.
+    pub default: Option<String>,
+    /// Nothing else can set it.
+    pub is_generated: bool,
+    /// Part of the primary key.
+    pub is_key: bool,
+    /// For `varchar(200)`.
+    pub max_length: Option<i32>,
+    /// The name of the table whose rows it refers to.
+    pub refers_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +188,86 @@ impl Database {
             .collect())
     }
 
+    /// The table with this name, as one writes it in SQL. Quotes can be left out.
+    pub async fn table(&mut self, name: &str) -> Result<Option<TableInfo>> {
+        let table: Option<(Oid, String, String)> = sqlx::query_as(
+            "select oid, relname::text, oid::regclass::text from pg_catalog.pg_class \
+             where oid = coalesce(to_regclass($1), to_regclass(quote_ident($1))) \
+             and relkind = any('{r,p,v,m,f}')",
+        )
+        .bind(name)
+        .fetch_optional(&mut self.connection)
+        .await
+        .or_else(|error| match error.as_database_error() {
+            // Not a name at all.
+            Some(_) => Ok(None),
+            None => Err(error),
+        })?;
+        let Some((oid, name, sql_name)) = table else {
+            return Ok(None);
+        };
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            bool,
+            bool,
+            Option<String>,
+            bool,
+            bool,
+            Option<i32>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "select attname::text, quote_ident(attname), \
+             (select min(relname::text) from pg_catalog.pg_constraint join pg_catalog.pg_class c on c.oid = confrelid \
+               where conrelid = attrelid and contype = 'f' and conkey = array[attnum]), \
+             attnotnull, atthasdef or attidentity <> '', pg_catalog.pg_get_expr(adbin, adrelid), \
+             attgenerated <> '' or attidentity = 'a', \
+             exists (select from pg_catalog.pg_constraint \
+               where conrelid = attrelid and contype = 'p' and attnum = any(conkey)), \
+             case when atttypid = any('{varchar,bpchar}'::regtype[]) and atttypmod > 4 then atttypmod - 4 end \
+             from pg_catalog.pg_attribute \
+             left join pg_catalog.pg_attrdef on adrelid = attrelid and adnum = attnum \
+             where attnum > 0 and not attisdropped and attrelid = $1 order by attnum",
+        )
+        .bind(oid)
+        .fetch_all(&mut self.connection)
+        .await?;
+        let text = AssertSqlSafe(format!("select * from {sql_name}")).into_sql_str();
+        let statement: PgStatement = (&mut self.connection).prepare(text).await?;
+        let columns = rows.into_iter().zip(statement.columns());
+        let columns = columns.map(|(row, column)| {
+            let (
+                name,
+                sql_name,
+                refers_to,
+                not_null,
+                has_default,
+                default,
+                is_generated,
+                is_key,
+                max_length,
+            ) = row;
+            ColumnInfo {
+                name,
+                sql_name,
+                refers_to,
+                info: column.type_info().clone(),
+                not_null,
+                has_default,
+                default,
+                is_generated,
+                is_key,
+                max_length,
+            }
+        });
+        Ok(Some(TableInfo {
+            columns: columns.collect(),
+            name,
+            sql_name,
+        }))
+    }
+
     /// All tables and views, apart from those of Postgres itself.
     pub async fn tables(&mut self) -> Result<Vec<Table>> {
         type Row = (String, String, bool, Vec<String>, Vec<bool>);
@@ -204,7 +313,10 @@ fn instead_of_text(message: &str) -> Option<&str> {
 fn explain(error: &PgDatabaseError, sql: &Sql, rendered: &str) -> String {
     let mut text = error.message().to_owned();
     if let Some(PgErrorPosition::Original(position)) = error.position() {
-        text.push_str(&format!(", in `{}`", sql.line_at(rendered, position)));
+        let line = sql.line_at(rendered, position);
+        if !line.contains(SORT) {
+            text.push_str(&format!(", in `{line}`"));
+        }
     }
     if let Some(hint) = error.hint() {
         text.push_str(&format!(". {hint}"));

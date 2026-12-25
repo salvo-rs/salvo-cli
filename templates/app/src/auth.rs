@@ -1,5 +1,6 @@
 //! Sign-up and login with an email address and a password.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -67,11 +68,21 @@ struct Token {
 async fn register(req: &mut Request, depot: &Depot) -> Result<Json<Token>, QueryError> {
     let form: Registration = req.parse_json().await?;
     let email = normalize(&form.email);
+    let mut problems = BTreeMap::new();
+    let mut add =
+        |field: &str, problem: &str| problems.insert(field.to_owned(), problem.to_owned());
     if !email.contains('@') {
-        return Err(invalid("this is not an email address"));
+        add("email", "is not an email address");
     }
     if form.password.chars().count() < 8 {
-        return Err(invalid("the password needs at least 8 characters"));
+        add("password", "needs at least 8 characters");
+    }
+    // As in [generate.check] in salvo.toml, which is for the queries with a route.
+    if form.name.trim().is_empty() || form.name.chars().count() > 100 {
+        add("name", "needs 1 to 100 characters");
+    }
+    if !problems.is_empty() {
+        return Err(QueryError::InvalidFields(problems));
     }
     let params = CreateUserParams {
         id: Uuid::now_v7(),
@@ -107,10 +118,6 @@ async fn login(req: &mut Request, depot: &Depot) -> Result<Json<Token>, QueryErr
 
 fn normalize(email: &str) -> String {
     email.trim().to_lowercase()
-}
-
-fn invalid(message: &str) -> QueryError {
-    QueryError::Answer(StatusCode::BAD_REQUEST, "INVALID_REQUEST", message.into())
 }
 
 fn token(user_id: Uuid) -> Result<Json<Token>, QueryError> {

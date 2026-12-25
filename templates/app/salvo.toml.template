@@ -11,6 +11,10 @@ private = ["password_hash"]
 # In every route, `:user_id` is the user who is logged in, and not something the client sends.
 user_id = "login"
 
+[generate.check]
+# What the body of a request may have in `name`, wherever it is. The keys are explained by `salvo generate --help`.
+name = { min = 1, max = 100 }
+
 [modules.jwt-auth]
 path = "src/hoops/jwt_auth.rs"
 

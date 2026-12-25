@@ -91,7 +91,23 @@ pub struct UpdateMeParams {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[salvo(schema(name = "UpdateMeBody"))]
 pub struct UpdateMeBody {
+    #[salvo(schema(min_length = 1, max_length = 100))]
     pub name: Option<String>,
+}
+
+impl UpdateMeBody {
+    /// Names every value that is too long, too big or missing.
+    fn check(&self) -> Result<(), QueryError> {
+        let mut problems = super::Problems::default();
+        if self
+            .name
+            .iter()
+            .any(|value| value.trim().is_empty() || value.chars().count() > 100)
+        {
+            problems.add("name", "needs 1 to 100 characters");
+        }
+        problems.into_result()
+    }
 }
 
 /// Changes the user who is logged in
@@ -121,6 +137,7 @@ async fn handle_update_me(req: &mut Request, depot: &Depot) -> Result<Json<User>
     let login_user_id: Uuid =
         crate::hoops::jwt_auth::user_id(depot).ok_or(QueryError::Unauthorized)?;
     let body: UpdateMeBody = req.parse_json().await?;
+    body.check()?;
     let params = UpdateMeParams {
         name: body.name,
         user_id: login_user_id,

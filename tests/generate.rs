@@ -784,6 +784,46 @@ fn every_wrong_query_is_explained_at_once() {
             "sql = \"\"\"\nupdate teams\nset label = t.name\nfrom :list t\"\"\"",
             "in `set label = t.name`",
         ),
+        (
+            "returns = 'page'\nsort = ['title']\nsql = 'select name from users'",
+            "sort has `title`, but the SQL returns no column",
+        ),
+        (
+            "returns = 'one'\nsort = ['id']\nsql = 'select id from users'",
+            "sort is for",
+        ),
+        (
+            "returns = 'many'\nsort = ['notes']\nsql = 'select id, note::json as notes from orders'",
+            "sort `notes`: could not identify an ordering operator for type json",
+        ),
+        (
+            "returns = 'many'\nsort = ['a', 'A']\nsql = 'select 1 as a, 2 as \"A\"'",
+            "rename the column with `as`",
+        ),
+        (
+            "route = 'POST /20'\ncheck.id.max = 3\nsql = 'delete from users where id = :id'",
+            "check.id: only texts, numbers and lists can have limits",
+        ),
+        (
+            "route = 'POST /21'\ncheck.name = { min = 3, max = 2 }\nsql = 'update users set name = :name'",
+            "check.name: no value is at least 3 and at most 2",
+        ),
+        (
+            "route = 'POST /22'\ncheck.name.min = 0.5\nsql = 'update users set name = :name'",
+            "check.name: 0.5 is not a number of characters",
+        ),
+        (
+            "route = 'POST /23'\ncheck.n.max = 40000\nsql = 'delete from users where length(name) = :n::int2'",
+            "check.n: 40000 does not fit into its type",
+        ),
+        (
+            "route = 'POST /24'\ncheck.teams.name.max = -1\nsql = 'insert into teams (name) select t.name from :teams t'",
+            "check.teams.name: -1 is not a number of characters",
+        ),
+        (
+            "returns = 'many'\nsort = ['people']\nsql = 'select id, array(select id, name from users) as people from teams'",
+            "sort has `people`, but that is a list of rows",
+        ),
     ];
     let file: String = cases
         .iter()
@@ -962,16 +1002,114 @@ fn explains_what_it_needs_before_it_starts() {
             "sql = 'delete from teams'\nlogin = true",
             "login only applies to a query with a route",
         ),
+        (
+            "sql = 'delete from teams'\nhoops = ['crate::a::b']",
+            "hoops only applies to a query with a route",
+        ),
+        (
+            "sql = 'delete from teams where name = :name'\ncheck.name.max = 3",
+            "check only applies to a query with a route",
+        ),
+        (
+            "returns = 'page'\nsql = 'select id from teams'",
+            "without an order, rows can be on two pages or on none",
+        ),
+        (
+            "returns = 'page'\nsql = 'select id from (select id from teams order by id limit 3) t'",
+            "without an order",
+        ),
+        (
+            "returns = 'page'\nsort = ['id']\nsql = 'select id from teams limit 3'",
+            "remove them from the SQL",
+        ),
+        (
+            "returns = 'many'\nsort = ['id']\nsql = 'select id from teams order by id'",
+            "sort writes the `order by`",
+        ),
+        (
+            "returns = 'many'\nsort = ['id', '-id']\nsql = 'select id from teams'",
+            "sort has `id` twice",
+        ),
+        (
+            "returns = 'many'\nsort = ['id']\nsql = 'delete from teams returning id'",
+            "sort is for `select`",
+        ),
+        (
+            "returns = 'many'\nsort = ['id']\nsql = 'select id from teams where name = :sort'",
+            "the client already sends `sort` for the order",
+        ),
+        (
+            "returns = 'page'\nsql = 'select id from teams where name = :size order by id'",
+            "the client already sends `size` for the page",
+        ),
+        (
+            "returns = 'page'\nsql = 'select id from teams where name = :limit order by id'",
+            "has a `:limit` of its own",
+        ),
+        (
+            "returns = 'many'\npage.size = 3\nsql = 'select id from teams'",
+            "page only applies to",
+        ),
+        (
+            "returns = 'page'\npage.size = 300\nsql = 'select id from teams order by id'",
+            "at most page.max, which is 100",
+        ),
+        (
+            "route = 'POST /30'\ncheck.label.max = 3\nsql = 'delete from teams where name = :name'",
+            "check.label is not used in the SQL as `:label`",
+        ),
+        (
+            "route = 'POST /31'\ncheck.list.y.max = 3\nsql = 'insert into a (x) select l.x from :list l'",
+            "the SQL has no list `:list` with a field `y`",
+        ),
+        (
+            "route = 'DELETE /32/{name}'\ncheck.name.max = 3\nsql = 'delete from teams where name = :name'",
+            "`name` is in the path",
+        ),
+        (
+            "route = 'POST /33'\ncheck.user_id.max = 3\nsql = 'delete from teams where name = :user_id'",
+            "the client does not send `user_id`",
+        ),
+        (
+            "route = 'POST /34'\ncheck.name.max = 'x'\nsql = 'delete from teams where name = :name'",
+            "expected a number",
+        ),
+        (
+            "route = 'POST /37'\ncheck.name = { mx = 3 }\nsql = 'delete from teams where name = :name'",
+            "check.name: there is `min` and `max`, but no `mx`",
+        ),
+        (
+            "route = 'POST /38'\nhoops = ['crate::a::b // c']\nsql = 'delete from teams'",
+            "is not a path like",
+        ),
+        (
+            "route = 'POST /35'\nhoops = ['require_admin']\nsql = 'delete from teams'",
+            "is not a path like",
+        ),
+        (
+            "route = 'POST /36'\nhoops = ['crate::a::b; panic!()']\nsql = 'delete from teams'",
+            "is not a path like",
+        ),
     ];
     for (query, expected) in cases {
         let root = demo(&[("queries/a.toml", &format!("[x]\n{query}\n"))]);
         let (name, message) = code(&root, &["generate"]);
-        assert_eq!(name, "INVALID_QUERY");
+        assert_eq!(name, "INVALID_QUERY", "{query}");
         assert!(
             message.contains(expected),
             "expected {expected} in {message}"
         );
     }
+
+    let root = demo(&[(
+        "queries/a.toml",
+        "login = true\n[x]\nsql = 'delete from teams'\n",
+    )]);
+    let (_, message) = code(&root, &["generate"]);
+    assert!(
+        message.contains("Before the first one there can only be `hoops`"),
+        "{message}"
+    );
 
     let query =
         "[x]\nroute = 'GET /{user_id}'\nreturns = 'one'\nsql = 'select :user_id::int as x'\n";
@@ -1185,6 +1323,22 @@ async fn the_examples_do_what_they_say() {
     assert_eq!(comments[1]["writer"], json!({"id": ANN, "name": "Ann"}));
     assert_eq!(find(&posts, one)["comments"], json!([]));
     assert_eq!(posts[0]["title"], "Five");
+
+    // Pages of them, and the way down a long list.
+    let found = api.send("GET", "/posts/search?keyword=o&sort=title&size=2", ANN, Value::Null).await;
+    assert_eq!(found.0, 200, "{}", found.1);
+    let titles = |posts: &Value| -> Vec<String> {
+        posts.as_array().unwrap().iter().map(|post| post["title"].as_str().unwrap().to_owned()).collect()
+    };
+    let total = api.number("select count(*) from posts where title ilike '%o%'").await;
+    assert_eq!((&found.1["total"], found.1["items"].as_array().unwrap().len()), (&json!(total), 2));
+    let all = api.send("GET", "/posts/older", ANN, Value::Null).await.1;
+    assert_eq!(titles(&all), titles(&posts));
+    let rest = api.send("GET", &format!("/posts/older?before={}", all[1]["id"].as_str().unwrap()), ANN, Value::Null).await.1;
+    assert_eq!(titles(&rest), titles(&all)[2..]);
+    let blank = json!({"comments": [{"id": four, "body": " "}]});
+    let (status, error) = api.send("PATCH", "/comments/batch", ANN, blank).await;
+    assert_eq!((status, &error["error"]["fields"]), (400, &json!({"comments.0.body": "needs 1 to 2000 characters"})));
 
     // Replace the children: one stays, one is new, one is gone.
     let second = comments[1]["id"].as_str().unwrap();
@@ -1578,4 +1732,614 @@ fn lists_and_objects_can_have_every_type() {
     cargo(&root, &["check"], &url);
     write(root.path(), "src/tests.rs", TEAM_TESTS);
     cargo(&root, &["test"], &url);
+}
+
+const PAGES: &str = r#"
+hoops = ["crate::rules::mark"]
+
+[list_orders]
+route = "GET /orders"
+returns = "page"
+row = "Order"
+page = { size = 2, max = 5 }
+sort = ["-id", "due", "author.name", "type"]
+sql = '''
+select o.id, o.due, o."type", u.name as "author.name",
+  array(select t.name from teams t where t.id = u.team_id and t.name <> :hidden) as teams
+from orders o join users u on u.id = o.user_id
+where (:type?::text is null or o."type" = :type) and (:not?::uuid[] is null or u.id <> all(:not))
+for update of o;
+'''
+
+[list_teams]
+route = "GET /teams"
+returns = "page"
+sql = "select name from teams order by name, id"
+
+[some_teams]
+route = "GET /teams/some"
+returns = "many"
+sort = ["name"]
+sql = "select name from teams limit :limit -- few"
+
+[all_teams]
+route = "GET /teams/all"
+returns = "many"
+sort = ["name"]
+sql = "select name from teams; -- everyone"
+
+[big_orders]
+returns = "page"
+sort = ["-amount"]
+sql = "select id, amount from orders where amount > :min; -- newest first"
+
+[add_orders]
+route = "POST /orders"
+returns = "many"
+hoops = ["crate::rules::only(\"ann\")"]
+check.orders.min = 1
+check.orders.type.max = 9
+sql = '''
+insert into orders (user_id, amount, due, "type")
+select :user_id, o.amount, o.due?, o.type from :orders o returning id
+'''
+
+[edit_order]
+route = "PATCH /orders/{id}"
+returns = "one"
+row = "Order"
+check.type = {}
+check.amount = { min = 0.5, max = 99.95 }
+check.nick = { max = 5 }
+check.roles.max = 1
+sql = '''
+with o as (
+  update orders set amount = coalesce(:amount?, amount), "type" = coalesce(:type?, "type"),
+    nick = case when :nick.sent then :nick::text::citext else nick end, roles = coalesce(:roles?, roles)
+  where id = :id and user_id = :user_id returning *
+)
+select o.id, o.due, o."type", u.name as "author.name", array(select t.name from teams t where false) as teams
+from o join users u on u.id = o.user_id
+'''
+"#;
+
+const RULES: &str = r#"
+pub mod rules {
+    use salvo::prelude::*;
+
+    #[handler]
+    pub async fn mark(res: &mut Response) {
+        res.add_header("x-mark", "1", true).unwrap();
+    }
+
+    pub struct Only(&'static str);
+
+    pub fn only(role: &'static str) -> Only {
+        Only(role)
+    }
+
+    #[handler]
+    impl Only {
+        async fn handle(&self, req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
+            if req.header::<String>("x-role").as_deref() != Some(self.0) {
+                res.status_code(StatusCode::FORBIDDEN);
+                ctrl.skip_rest();
+            }
+        }
+    }
+}
+"#;
+
+const PAGE_TESTS: &str = r##"use salvo::prelude::*;
+use salvo::test::{ResponseExt, TestClient};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use crate::queries::orders::{self, BigOrdersParams, BigOrdersSort};
+
+const ANN: &str = "019b0000-0000-7000-8000-000000000001";
+const BOB: &str = "019b0000-0000-7000-8000-000000000002";
+
+struct Api(Service);
+
+impl Api {
+    async fn send(&self, method: &str, path: &str, role: &str, body: Value) -> (u16, Value) {
+        let url = format!("http://127.0.0.1{path}");
+        let request = match method {
+            "GET" => TestClient::get(url),
+            "PATCH" => TestClient::patch(url).json(&body),
+            _ => TestClient::post(url).json(&body),
+        };
+        let request = request.add_header("x-user", ANN, true).add_header("x-role", role, true);
+        let mut res = request.send(&self.0).await;
+        assert_eq!(res.headers()["x-mark"], "1", "the hoop of the file");
+        let text = res.take_string().await.unwrap_or_default();
+        let status = res.status_code.unwrap().as_u16();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// The total, and one field of every item.
+    async fn page(&self, query: &str, field: &str) -> (i64, Vec<Value>) {
+        let (status, page) = self.send("GET", &format!("/orders?hidden=-&{query}"), "", Value::Null).await;
+        assert_eq!(status, 200, "{query}: {page}");
+        let items = page["items"].as_array().unwrap().iter();
+        (page["total"].as_i64().unwrap(), items.map(|item| item.pointer(field).unwrap().clone()).collect())
+    }
+
+    async fn wrong(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, body) = self.send(method, path, "ann", body).await;
+        assert_eq!((status, &body["error"]["code"]), (400, &json!("INVALID_VALUE")), "{path} {body}");
+        body["error"]["fields"].clone()
+    }
+}
+
+#[tokio::test]
+async fn pages_have_an_order_and_requests_have_limits() {
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await.unwrap();
+    let api = Api(Service::new(crate::app(pool.clone())));
+    sqlx::raw_sql(
+        "insert into teams (name) values ('Blue'), ('Red'), ('Green');
+         insert into users (id, email, name) values
+         ('019b0000-0000-7000-8000-000000000001', 'a', 'Ann'), ('019b0000-0000-7000-8000-000000000002', 'b', 'Bob')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(api.send("GET", "/orders?hidden=-", "", Value::Null).await, (200, json!({"items": [], "total": 0})));
+
+    // Who may do it, and what they may send. Fields of a list have a number, from 0.
+    let one = json!({"amount": 1, "type": "a"});
+    assert_eq!(api.send("POST", "/orders", "bob", json!({"orders": [one]})).await, (403, Value::Null));
+    let fields = api.wrong("POST", "/orders", json!({"orders": []})).await;
+    assert_eq!(fields, json!({"orders": "needs 1 to 3 items"}));
+    let blank = json!({"amount": 1, "type": " \t"});
+    let long = json!({"amount": 1, "type": "1234567890"});
+    let fields = api.wrong("POST", "/orders", json!({"orders": [blank, one, long, one]})).await;
+    assert_eq!(
+        fields,
+        json!({
+            "orders": "needs 1 to 3 items",
+            "orders.0.type": "needs 1 to 9 characters",
+            "orders.2.type": "needs 1 to 9 characters",
+        })
+    );
+    // What the hoop turned down and what was not valid changed nothing.
+    assert_eq!(api.page("", "/id").await.0, 0);
+
+    let order = |kind: &str, due: Option<&str>| json!({"amount": 2, "type": kind, "due": due});
+    let list = json!({"orders": [order("ééééééééé", Some("2030-01-02")), order("b", None), order("c", Some("2030-01-01"))]});
+    let (status, ids) = api.send("POST", "/orders", "ann", list).await;
+    assert_eq!(status, 200, "{ids}");
+    let list = json!({"orders": [order("b", None), order("b", Some("2030-01-03"))]});
+    assert_eq!(api.send("POST", "/orders", "ann", list).await.0, 200);
+    sqlx::query("update orders set user_id = $1::uuid where type = 'c'").bind(BOB).execute(&pool).await.unwrap();
+
+    // Pages: two rows each here, and the total is right on the last one and after it, too.
+    let kinds = |list: &[&str]| list.iter().map(|kind| json!(kind)).collect::<Vec<_>>();
+    assert_eq!(api.page("", "/type").await, (5, kinds(&["b", "b"])));
+    assert_eq!(api.page("page=2", "/type").await, (5, kinds(&["c", "b"])));
+    assert_eq!(api.page("page=3", "/type").await, (5, kinds(&["ééééééééé"])));
+    assert_eq!(api.page("page=4", "/type").await, (5, vec![]));
+    assert_eq!(api.page("page=9223372036854775807&size=5", "/type").await, (5, vec![]));
+    assert_eq!(api.page("size=5", "/type").await.1.len(), 5);
+    assert_eq!(api.page("type=b", "/type").await, (3, kinds(&["b", "b"])));
+    assert_eq!(api.page("type=x", "/type").await, (0, vec![]));
+    assert_eq!(api.page(&format!("not={ANN}"), "/author/name").await, (1, vec![json!("Bob")]));
+    let fields = api.wrong("GET", "/orders?hidden=-&page=0&size=6", Value::Null).await;
+    assert_eq!(fields, json!({"page": "must be at least 1", "size": "must be from 1 to 5"}));
+
+    // The order: null comes last both ways, and the same values follow the default column.
+    let days = |list: &[Option<&str>]| list.iter().map(|day| json!(day)).collect::<Vec<_>>();
+    let (one, two, three) = (Some("2030-01-01"), Some("2030-01-02"), Some("2030-01-03"));
+    assert_eq!(api.page("size=5&sort=due", "/due").await.1, days(&[one, two, three, None, None]));
+    assert_eq!(api.page("size=5&sort=-due", "/due").await.1, days(&[three, two, one, None, None]));
+    let first = ids[1]["id"].clone();
+    assert_eq!(api.page("size=5&sort=due", "/id").await.1[3], first);
+    assert_eq!(api.page("size=5&sort=-due", "/id").await.1[4], first);
+    assert_eq!(api.page("sort=-author.name", "/author/name").await.1, kinds(&["Bob", "Ann"]));
+    assert_eq!(api.page("sort=id", "/id").await.1[0], ids[0]["id"]);
+    for sort in ["nick", "amount", "--id", "", "id;"] {
+        let (status, body) = api.send("GET", &format!("/orders?hidden=-&sort={sort}"), "", Value::Null).await;
+        assert_eq!((status, &body["error"]["code"]), (400, &json!("INVALID_REQUEST")), "{sort}");
+    }
+
+    // An `order by` of its own, and an order without pages.
+    let teams = json!({"items": [{"name": "Blue"}, {"name": "Green"}, {"name": "Red"}], "total": 3});
+    assert_eq!(api.send("GET", "/teams", "", Value::Null).await.1, teams);
+    let teams = json!({"items": [{"name": "Green"}], "total": 3});
+    assert_eq!(api.send("GET", "/teams?page=2&size=1", "", Value::Null).await.1, teams);
+    let all = api.send("GET", "/teams/all?sort=-name", "", Value::Null).await.1;
+    assert_eq!(all, json!([{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}]));
+    let some = api.send("GET", "/teams/some?limit=2&sort=-name", "", Value::Null).await.1;
+    assert_eq!(some, json!([{"name": "Red"}, {"name": "Green"}]));
+
+    // Limits for one value: left out, null, and on the edge.
+    let path = format!("/orders/{}", ids[0]["id"].as_str().unwrap());
+    let edit = async |body: Value| api.send("PATCH", &path, "", body).await.0;
+    for fine in [json!({}), json!({"nick": null}), json!({"nick": "ééééé"}), json!({"amount": 0.5}), json!({"amount": "99.95"})] {
+        assert_eq!(edit(fine.clone()).await, 200, "{fine}");
+    }
+    // The limit from the settings is off here.
+    assert_eq!(edit(json!({"type": "", "roles": ["admin"]})).await, 200);
+    let wrong = json!({"amount": 0.49, "nick": "123456", "roles": ["admin", "member"]});
+    assert_eq!(
+        api.wrong("PATCH", &path, wrong).await,
+        json!({"amount": "must be from 0.5 to 99.95", "nick": "needs at most 5 characters", "roles": "needs at most 1 item"})
+    );
+    assert_eq!(edit(json!({"amount": 99.96})).await, 400);
+
+    // Without a route there are two functions.
+    sqlx::query("update orders set amount = 9 where type = 'c'").execute(&pool).await.unwrap();
+    let params = BigOrdersParams { min: "1.5".parse().unwrap(), limit: 1, offset: 0, sort: None };
+    let big = orders::big_orders(&pool, &params).await.unwrap();
+    assert_eq!((big.len(), big[0].amount.to_string().as_str()), (1, "99.95"));
+    assert_eq!(orders::big_orders_total(&pool, &params).await.unwrap(), 5);
+    let params = BigOrdersParams { offset: 4, sort: Some(BigOrdersSort::AmountDesc), ..params };
+    assert_eq!(orders::big_orders(&pool, &params).await.unwrap()[0].amount.to_string(), "2.00");
+}
+
+#[tokio::test]
+async fn the_docs_of_pages() {
+    let pool = PgPool::connect_lazy("postgres://localhost").unwrap();
+    let (doc, problems) = OpenApi::new("Demo", "1.0.0").merge_router_with_diagnostics(&crate::app(pool), "/");
+    assert!(problems.is_empty(), "{problems:?}");
+    let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let list = &doc["paths"]["/orders"]["get"];
+    let params = list["parameters"].as_array().unwrap();
+    let names: Vec<_> = params.iter().map(|param| param["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["hidden", "type", "not", "sort", "page", "size"]);
+    let sort = json!(["-id", "id", "due", "-due", "author.name", "-author.name", "type", "-type"]);
+    assert_eq!(schemas["ListOrdersSort"]["enum"], sort);
+    assert_eq!((&params[5]["schema"]["minimum"], &params[5]["schema"]["maximum"]), (&json!(1), &json!(5)));
+    let answer = &list["responses"]["200"]["content"]["application/json"]["schema"]["$ref"];
+    assert_eq!(answer, "#/components/schemas/OrderPage");
+    assert_eq!(schemas["OrderPage"]["required"], json!(["items", "total"]));
+    assert_eq!(schemas["OrderPage"]["properties"]["items"]["items"]["$ref"], "#/components/schemas/Order");
+    assert_eq!(list["responses"].as_object().unwrap().keys().collect::<Vec<_>>(), ["200", "400", "500"]);
+    let orders = &schemas["AddOrdersBody"]["properties"]["orders"];
+    assert_eq!((&orders["minItems"], &orders["maxItems"]), (&json!(1), &json!(3)));
+    let kind = &schemas["AddOrdersOrder"]["properties"]["type"];
+    assert_eq!((&kind["minLength"], &kind["maxLength"]), (&json!(1), &json!(9)));
+    let edit = &schemas["EditOrderBody"]["properties"];
+    assert_eq!((&edit["nick"]["maxLength"], edit["type"].get("maxLength")), (&json!(5), None));
+}
+"##;
+
+#[test]
+#[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
+fn pages_checks_and_hoops_work() {
+    let database = Database::new("pages", SCHEMA);
+    let url = database.url();
+    let generate = ["generate", "--database-url", &url];
+    let root = demo(&[("queries/orders.toml", PAGES)]);
+    let main = MAIN.replace(
+        "\n#[salvo::handler]",
+        &format!("{RULES}\n#[salvo::handler]"),
+    );
+    write(
+        root.path(),
+        "src/main.rs",
+        &read(&root, "src/main.rs").replace(MAIN, &main),
+    );
+    let settings = read(&root, "salvo.toml");
+    let limits = "\n[generate.check]\ntype = { min = 1, max = 10 }\norders = { max = 3 }\nheading = { max = 9 }\n";
+    write(root.path(), "salvo.toml", &format!("{settings}{limits}"));
+
+    let report = succeed(&root, &generate);
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains("No query uses `:heading`, which is under [generate.check]"),
+        "{notes}"
+    );
+    assert_eq!(report["notes"].as_array().unwrap().len(), 1);
+    let queries = report["queries"].as_array().unwrap();
+    let add = queries
+        .iter()
+        .find(|query| query["function"] == "orders::add_orders")
+        .unwrap();
+    assert_eq!(
+        add["hoops"],
+        serde_json::json!(["crate::rules::mark", "crate::rules::only(\"ann\")"])
+    );
+    cargo(&root, &["check"], &url);
+    let manifest = read(&root, "Cargo.toml");
+    let manifest = manifest.replace(
+        "[dev-dependencies]\n",
+        "[dev-dependencies]\nserde_json = \"1\"\n",
+    );
+    write(root.path(), "Cargo.toml", &manifest);
+    write(root.path(), "src/tests.rs", PAGE_TESTS);
+    cargo(&root, &["test", "pages"], &url);
+    let check = [&generate[..], &["--check"]].concat();
+    assert_eq!(succeed(&root, &check)["status"], "up_to_date");
+
+    // A project from before there were pages has an error type that cannot name the fields.
+    let error = read(&root, "src/query_error.rs");
+    write(
+        root.path(),
+        "src/query_error.rs",
+        &error.replace("InvalidFields", "Other"),
+    );
+    let (code, json) = salvo(&root, &generate);
+    assert_eq!((code, &json["error"]["code"]), (1, &"OLD_MODULE".into()));
+    assert!(
+        json["error"]["message"]
+            .to_string()
+            .contains("salvo update query-error")
+    );
+}
+
+const TABLES: &str = r#"
+create table posts (
+    id uuid primary key,
+    user_id uuid not null references users,
+    title varchar(20) not null,
+    body text,
+    state user_role not null default 'member',
+    tags text[] not null default '{}',
+    meta jsonb,
+    "order" int not null default 0,
+    "Weird Name" text,
+    area int4range,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null,
+    deleted_at timestamptz
+);
+create table product_categories (
+    id bigint generated always as identity primary key,
+    name citext not null,
+    price numeric(10, 2) not null,
+    double_price numeric generated always as (price * 2) stored
+);
+create table countries (code char(2) primary key, name text not null);
+create table only_ids (id uuid primary key default uuidv7());
+create table "order" (id serial primary key, note text);
+create table post_tags (post_id uuid, tag text, primary key (post_id, tag));
+create table secrets (id uuid primary key default uuidv7(), password_hash text not null, name text);
+create table profiles (user_id uuid primary key references users, bio text, name varchar(9) not null);
+create table contacts (id uuid primary key, name varchar(255) not null, "itemName" text, author_id uuid references users);
+create table products (id uuid primary key, name jsonb not null, title varchar(5) not null);
+create table "Odd-Names" (
+    "item-id" uuid, "left" int, "right" int, "authorization" text, self text, "2fa" bool, "a-b" text, a_b text,
+    "名" text, quotes text not null default '''''', "time" time, primary key ("item-id") include ("left")
+);
+create table match (id uuid primary key default uuidv7());
+create table "2020_reports" (id uuid primary key default uuidv7());
+create table hosts (address inet primary key);
+create schema shop;
+create table shop.carts (id uuid primary key default uuidv7(), user_id uuid not null, size real);
+"#;
+
+const DRAFT_TESTS: &str = r##"use salvo::prelude::*;
+use salvo::test::{ResponseExt, TestClient};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+const ANN: &str = "019b0000-0000-7000-8000-000000000001";
+const BOB: &str = "019b0000-0000-7000-8000-000000000002";
+
+async fn send(service: &Service, method: &str, path: &str, user: &str, body: Value) -> (u16, Value) {
+    let url = format!("http://127.0.0.1{path}");
+    let request = match method {
+        "GET" => TestClient::get(url),
+        "PATCH" => TestClient::patch(url).json(&body),
+        "DELETE" => TestClient::delete(url),
+        _ => TestClient::post(url).json(&body),
+    };
+    let mut res = request.add_header("x-user", user, true).send(service).await;
+    let text = res.take_string().await.unwrap_or_default();
+    (res.status_code.unwrap().as_u16(), serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn the_drafts_do_what_one_expects() {
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await.unwrap();
+    let service = Service::new(crate::app(pool.clone()));
+    let api = async |method: &str, path: &str, user: &str, body: Value| send(&service, method, path, user, body).await;
+    for (id, name) in [(ANN, "Ann"), (BOB, "Bob")] {
+        let insert = "insert into users (id, email, name) values ($1::uuid, $2, $2)";
+        sqlx::query(insert).bind(id).bind(name).execute(&pool).await.unwrap();
+    }
+
+    // Rows that belong to someone.
+    let post = json!({"id": ANN, "user_id": BOB, "title": "One", "deleted_at": "2020-01-01T00:00:00Z"});
+    assert_eq!(api("POST", "/posts", "", post.clone()).await.0, 401);
+    let (status, post) = api("POST", "/posts", ANN, post).await;
+    assert_eq!(status, 200, "{post}");
+    assert_ne!(post["id"], ANN);
+    assert_eq!((&post["user_id"], &post["order"], &post["state"]), (&json!(ANN), &json!(0), &json!("member")));
+    assert_eq!((post.get("deleted_at"), post.get("area"), &post["weird_name"]), (None, None, &Value::Null));
+    let long = json!({"title": "123456789012345678901"});
+    assert_eq!(api("POST", "/posts", ANN, long).await.1["error"]["fields"]["title"], "needs at most 20 characters");
+    let path = format!("/posts/{}", post["id"].as_str().unwrap());
+    let edit = json!({"body": "b", "weird_name": "w", "order": 7});
+    let (status, edited) = api("PATCH", &path, ANN, edit).await;
+    assert_eq!((status, &edited["title"], &edited["body"]), (200, &json!("One"), &json!("b")));
+    assert_eq!((&edited["weird_name"], &edited["order"]), (&json!("w"), &json!(7)));
+    assert_ne!(edited["updated_at"], post["updated_at"]);
+    assert_eq!(api("PATCH", &path, ANN, json!({"body": null})).await.1["body"], Value::Null);
+    for (method, body) in [("GET", Value::Null), ("PATCH", json!({"title": "?"})), ("DELETE", Value::Null)] {
+        assert_eq!(api(method, &path, BOB, body).await.0, 404);
+    }
+    assert_eq!(api("GET", "/posts?keyword=ON", ANN, Value::Null).await.1["total"], 1);
+    assert_eq!(api("GET", "/posts?keyword=x", ANN, Value::Null).await.1["total"], 0);
+    assert_eq!(api("GET", "/posts", BOB, Value::Null).await.1["total"], 0);
+    assert_eq!(api("DELETE", &path, ANN, Value::Null).await.0, 204);
+    assert_eq!(api("GET", &path, ANN, Value::Null).await.0, 404);
+    assert_eq!(api("DELETE", &path, ANN, Value::Null).await.0, 404);
+    assert_eq!(api("GET", "/posts", ANN, Value::Null).await.1["total"], 0);
+    let left: i64 = sqlx::query_scalar("select count(*) from posts").fetch_one(&pool).await.unwrap();
+    assert_eq!(left, 1);
+
+    // Rows of nobody, for whoever is logged in.
+    let new = json!({"name": "Tea", "price": "1.50"});
+    assert_eq!(api("POST", "/product-categories", "", new.clone()).await.0, 401);
+    let (status, made) = api("POST", "/product-categories", ANN, new).await;
+    assert_eq!((status, &made["id"], &made["double_price"]), (200, &json!(1), &json!("3.00")), "{made}");
+    assert_eq!(api("PATCH", "/product-categories/1", "", json!({})).await.0, 401);
+    assert_eq!(api("DELETE", "/product-categories/1", "", Value::Null).await.0, 401);
+    assert_eq!(api("GET", "/product-categories?keyword=te", "", Value::Null).await.0, 401);
+    assert_eq!(api("GET", "/product-categories?keyword=te", BOB, Value::Null).await.1["total"], 1);
+    let france = json!({"code": "FR", "name": "France"});
+    assert_eq!(api("POST", "/countries", ANN, france.clone()).await.1, france);
+    assert_eq!(api("POST", "/countries", ANN, france.clone()).await.0, 409);
+    assert_eq!(api("GET", "/countries/FR", BOB, Value::Null).await.1, france);
+    assert_eq!(api("POST", "/only-ids", ANN, json!({})).await.0, 200);
+    assert_eq!(api("POST", "/order", ANN, json!({"note": "n"})).await.1, json!({"id": 1, "note": "n"}));
+    assert_eq!(api("POST", "/carts", ANN, json!({"size": 1.5})).await.1["user_id"], ANN);
+
+    // A column that is private is not in the API at all, so there is no way to create such a row.
+    assert_eq!(api("POST", "/secrets", ANN, json!({"password_hash": "x"})).await.0, 405);
+    let secret = "insert into secrets (password_hash) values ('x') returning id::text";
+    let secret: String = sqlx::query_scalar(secret).fetch_one(&pool).await.unwrap();
+    let row = api("PATCH", &format!("/secrets/{secret}"), ANN, json!({"name": "s"})).await.1;
+    assert_eq!(row, json!({"id": secret, "name": "s"}));
+
+    // One row for each user.
+    let profile = api("POST", "/profiles", ANN, json!({"user_id": BOB, "name": "A"})).await;
+    assert_eq!(profile, (200, json!({"user_id": ANN, "bio": null, "name": "A"})));
+    assert_eq!(api("PATCH", "/profiles/mine", ANN, json!({"bio": "b"})).await.1["bio"], "b");
+    assert_eq!(api("GET", "/profiles/mine", BOB, Value::Null).await.0, 404);
+    assert_eq!(api("DELETE", "/profiles/mine", ANN, Value::Null).await.0, 204);
+
+    // Limits come from the settings and from the table, and names stay as they are where they can.
+    let contact = |name: &str| json!({"name": name, "itemName": "i"});
+    let problem = api("POST", "/contacts", ANN, contact(" ")).await.1["error"]["fields"].clone();
+    assert_eq!(problem, json!({"name": "needs 1 to 100 characters"}));
+    let (status, made) = api("POST", "/contacts", ANN, contact("n")).await;
+    assert_eq!((status, &made["itemName"]), (200, &json!("i")), "{made}");
+    let made = api("PATCH", &format!("/contacts/{}", made["id"].as_str().unwrap()), ANN, json!({"itemName": "j"})).await.1;
+    assert_eq!(made["itemName"], "j");
+    let product = json!({"name": {"any": [""]}, "title": "123456"});
+    let problem = api("POST", "/products", ANN, product).await.1["error"]["fields"].clone();
+    assert_eq!(problem, json!({"title": "needs at most 5 characters"}));
+
+    let odd = json!({
+        "left": 1, "right": 2, "authorization": "a", "self_": "s", "n2fa": true, "a_b_2": "-", "a_b": "_", "column": "名",
+        "time": "10:00:00",
+    });
+    let (status, made) = api("POST", "/odd-names", ANN, odd.clone()).await;
+    assert_eq!((status, &made["quotes"]), (200, &json!("''")), "{made}");
+    for (name, value) in odd.as_object().unwrap() {
+        assert_eq!(&made[name], value, "{name}");
+    }
+    assert_eq!(api("GET", "/odd-names?sort=item_id", ANN, Value::Null).await.1["items"], json!([made]));
+    assert_eq!(api("POST", "/match", ANN, json!({})).await.0, 200);
+    assert_eq!(api("POST", "/2020-reports", ANN, json!({})).await.0, 200);
+}
+"##;
+
+#[test]
+#[ignore = "requires a Postgres 18 server at SALVO_CLI_TEST_POSTGRES_URL"]
+fn a_table_becomes_an_api() {
+    let database = Database::new("drafts", &format!("{SCHEMA}{TABLES}"));
+    let url = database.url();
+    let root = demo(&[]);
+    let settings = read(&root, "salvo.toml")
+        .replace("\"users.email\"", "\"users.email\", \"password_hash\"")
+        + "\n[generate.check]\nname = { min = 1, max = 100 }\n";
+    write(root.path(), "salvo.toml", &settings);
+    let draft = |tables: &[&str]| {
+        let mut args = vec!["generate", "--database-url", &url];
+        args.extend(tables.iter().flat_map(|table| ["--table", table]));
+        salvo(&root, &args)
+    };
+
+    let fails = |tables: &[&str], expected: (i32, &str), text: &str| {
+        let before = snapshot(root.path());
+        let (exit, json) = draft(tables);
+        assert_eq!((exit, json["error"]["code"].as_str().unwrap()), expected);
+        assert!(
+            json["error"]["message"].to_string().contains(text),
+            "{json:#}"
+        );
+        assert_eq!(before, snapshot(root.path()));
+    };
+    fails(&["posts", "nothing"], (1, "NO_TABLE"), "no table nothing");
+    fails(
+        &["post_tags"],
+        (1, "NO_KEY"),
+        "no primary key of a single column",
+    );
+    fails(
+        &["posts", "Posts"],
+        (4, "FILE_EXISTS"),
+        "queries/posts.toml",
+    );
+    fails(&["posts_pkey"], (1, "NO_TABLE"), "no table posts_pkey");
+    fails(
+        &["hosts"],
+        (1, "NO_KEY"),
+        "the primary key `address` of hosts is INET",
+    );
+    // What is wrong elsewhere also keeps the draft from being written.
+    write(root.path(), "queries/bad.toml", "[x]\nsql = 'select 1'\n");
+    fails(&["posts"], (1, "INVALID_QUERY"), "queries/bad.toml");
+    std::fs::remove_file(root.path().join("queries/bad.toml")).unwrap();
+
+    let tables = [
+        "posts",
+        "product_categories",
+        "countries",
+        "only_ids",
+        "order",
+        "secrets",
+        "shop.carts",
+        "profiles",
+        "contacts",
+        "products",
+        "Odd-Names",
+        "match",
+        "2020_reports",
+    ];
+    let (exit, report) = draft(&tables);
+    assert_eq!(exit, 0, "{report:#}");
+    let created = serde_json::json!({"path": "queries/posts.toml", "action": "create"});
+    assert_eq!(report["files"][0], created);
+    assert!(
+        report["next"][0]
+            .to_string()
+            .contains("change what does not fit")
+    );
+    let queries = report["queries"].as_array().unwrap();
+    // No way to create a secret, to change a row that only has an id, or to list one's only
+    // profile.
+    assert_eq!(queries.len(), 13 * 5 - 5);
+    let is_open = |query: &&serde_json::Value| query["login"] == false;
+    assert_eq!(queries.iter().find(is_open), None);
+    let posts = read(&root, "queries/posts.toml");
+    assert!(posts.contains("# `area` is INT4RANGE"), "{posts}");
+    assert!(!posts.contains("Every user who is logged in"));
+    assert!(
+        read(&root, "queries/order.toml")
+            .contains("# Every user who is logged in may read and change all of these rows")
+    );
+    let contacts = read(&root, "queries/contacts.toml");
+    assert!(
+        contacts
+            .contains("# If `author_id` does (it refers to users), add `author_id = \"login\"`")
+    );
+    assert!(!contacts.contains("check."), "{contacts}");
+    assert!(
+        read(&root, "queries/products.toml")
+            .contains("\ncheck.name = {}\ncheck.title = { max = 5 }\n")
+    );
+    fails(
+        &["posts"],
+        (4, "FILE_EXISTS"),
+        "queries/posts.toml already exists",
+    );
+
+    cargo(&root, &["check"], &url);
+    let manifest = read(&root, "Cargo.toml");
+    let manifest = manifest.replace(
+        "[dev-dependencies]\n",
+        "[dev-dependencies]\nserde_json = \"1\"\n",
+    );
+    write(root.path(), "Cargo.toml", &manifest);
+    write(root.path(), "src/tests.rs", DRAFT_TESTS);
+    cargo(&root, &["test", "the_drafts"], &url);
+    let (exit, report) = draft(&[]);
+    assert_eq!((exit, &report["status"]), (0, &"up_to_date".into()));
 }

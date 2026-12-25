@@ -22,3 +22,24 @@ fn pool(depot: &Depot) -> Result<&PgPool, QueryError> {
         .get_typed()
         .map_err(|_| QueryError::Database(sqlx::Error::PoolClosed))
 }
+
+/// What is wrong with a request, by the name of the field.
+#[derive(Default)]
+struct Problems(std::collections::BTreeMap<String, String>);
+
+impl Problems {
+    fn add(&mut self, field: impl Into<String>, problem: &str) {
+        // Enough to see what is wrong with a long list.
+        if self.0.len() < 20 {
+            self.0.insert(field.into(), problem.into());
+        }
+    }
+
+    fn into_result(self) -> Result<(), QueryError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(QueryError::InvalidFields(self.0))
+        }
+    }
+}
