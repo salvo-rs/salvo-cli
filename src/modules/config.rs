@@ -8,6 +8,7 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::Failure;
+use super::generate::Limits;
 use super::plan::Plan;
 
 pub const FILE: &str = "salvo.toml";
@@ -44,6 +45,8 @@ pub struct Generate {
     pub private: Vec<String>,
     /// Where parameters come from in every query, like `params` of a single one.
     pub params: BTreeMap<String, String>,
+    /// What may be in the body of every request, like `check` of a single query.
+    pub check: BTreeMap<String, Limits>,
 }
 
 impl Default for Generate {
@@ -54,6 +57,7 @@ impl Default for Generate {
             login: None,
             private: Vec::new(),
             params: BTreeMap::new(),
+            check: BTreeMap::new(),
         }
     }
 }

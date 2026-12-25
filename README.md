@@ -81,18 +81,23 @@ create table posts (
 );
 ```
 
-Then the queries, in `queries/posts.toml`:
+```bash
+salvo generate --table posts    # writes queries/posts.toml, and the code for it
+```
+
+That is an API already: list, get, create, change and delete posts, where everyone sees only their own. From now on
+`queries/posts.toml` is yours. Change it, for example so that all posts are public and can be sorted:
 
 ```toml
 [list_posts]
-summary = "Finds posts by title, newest first"
+summary = "Finds posts by title"
 route = "GET /posts"
-returns = "many"
+returns = "page"
 row = "Post"
+sort = ["-id", "title"]
 sql = '''
 select id, title, body from posts
 where :keyword?::text is null or title ilike '%' || :keyword || '%'
-order by id desc limit least(coalesce(:limit?, 20), 100)
 '''
 
 [create_post]
@@ -100,6 +105,7 @@ route = "POST /posts"
 returns = "one"
 row = "Post"
 params.id = "uuidv7"
+check.title = { min = 1, max = 200 }
 sql = '''
 insert into posts (id, user_id, title, body) values (:id, :user_id, :title, :body?)
 returning id, title, body
@@ -121,12 +127,12 @@ sql = "delete from posts where id = :id and user_id = :user_id"
 ```
 
 ```bash
-salvo generate            # writes src/queries/, reads types from the database in DATABASE_URL
+salvo generate            # after every change. Reads types from the database in DATABASE_URL, writes src/queries/
 salvo generate --check    # for CI: fails if someone forgot to run it
 salvo generate --help     # every key, with examples
 ```
 
-That is all in a project from `salvo new`: the endpoints are under `/api` and in the API docs. In other projects, mount
+In a project from `salvo new`, the endpoints are under `/api` and in the API docs right away. In other projects, mount
 `queries::router(pool)`. You can also call `queries::posts::create_post(&pool, &params)` yourself, inside a transaction
 too. A query without a `route` only gets the function.
 
@@ -142,6 +148,23 @@ too. A query without a `route` only gets the function.
   `src/query_error.rs`, which decides what a failed request answers.
 
 Building the project needs no database.
+
+### Pages and sorting
+
+`returns = "page"` answers one page and the number of all rows, for `?page=2&size=50&sort=-title&keyword=salvo`:
+
+```json
+{"items": [{"id": "…", "title": "…", "body": null}], "total": 57}
+```
+
+- `salvo generate` adds the `limit` and `offset`, so leave them out. A page has 20 rows and at most 100, unless
+  `page = { size = 50, max = 500 }` says something else.
+- `sort` names the columns that clients can sort by, up and down. Anything else answers 400. The first one is the
+  default, and the others end with it, so start with something unique. Give each an index together with it, here
+  `create index on posts (title, id)`: every order is a statement of its own, so Postgres can use it.
+- Counting takes a second query, but only when the page does not tell the total itself. For a list with millions of
+  rows, or one that grows while people scroll, let the client send the last id that it has instead. That is
+  `older_posts` in `salvo generate --examples`.
 
 ### Joins, lists and batches
 
@@ -240,8 +263,37 @@ tenant_id = "crate::auth::tenant_id"
 - **Dates and flags that the server sets** go into the SQL: `updated_at = now()`, `where deleted_at is null`.
 
 A route is as open as its SQL, and `salvo generate` lists each one as `(login)` or `(public)`. Compare with `:user_id`
-where a row belongs to a user. If any user may do it, but nobody without a login, add `login = true` to the query. For
-other checks, such as a role, add a hoop to the router of a file: `queries::posts::router(pool).hoop(require_admin)`.
+where a row belongs to a user. If any user may do it, but nobody without a login, add `login = true` to the query.
+
+For anything else, such as a role or a rate limit, name hoops. At the top of a file they are for all its routes, in a
+query for that one:
+
+```toml
+hoops = ["crate::auth::require_admin"]
+
+[delete_user]
+route = "DELETE /users/{id}"
+hoops = ["crate::hoops::rate_limit::per_minute(10)"]
+sql = "delete from users where id = :id"
+```
+
+`check` says what a value may be: `min` and `max` are characters in a text, items in a list, or the value of a number.
+A text that needs a character needs one that is not a space. What is wrong comes back by field, all at once, so that a
+form can show it:
+
+```toml
+[create_posts]
+route = "POST /posts/batch"
+check.posts.max = 100                      # the list
+check.posts.title = { min = 1, max = 200 } # a field of each object
+```
+
+```json
+{"error": {"code": "INVALID_VALUE", "message": "…", "fields": {"posts.3.title": "needs 1 to 200 characters"}}}
+```
+
+`[generate.check]` in `salvo.toml` does this for the body of every request that has a field with the name. The limits are
+in the API docs too.
 
 ### API docs
 
@@ -250,6 +302,16 @@ a login, and what errors look like. A project from `salvo new` serves them at `/
 prints the lines to add. Your own handlers appear there too if they use `#[endpoint]` instead of `#[handler]`.
 
 The document is public like any other route, so remove it or put it behind a hoop if outsiders should not see it.
+
+It also gives a frontend its types. In a project from `salvo new`:
+
+```bash
+cargo run -- openapi > openapi.json                  # needs no database
+npx openapi-typescript openapi.json -o src/api.ts    # types for paths, bodies, answers and errors
+```
+
+With [openapi-fetch](https://openapi-ts.dev/openapi-fetch/), `api.GET("/api/posts", { params: { query: { sort: "-title" } } })`
+is checked when it compiles, up to the names that `sort` allows.
 
 ## Add modules
 

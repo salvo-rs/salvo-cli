@@ -81,6 +81,57 @@ pub struct Nested {
     pieces: Vec<Piece>,
 }
 
+/// Stands for the `order by` that the client chooses.
+pub const SORT: &str = "\"salvo sort\"";
+
+/// Where the last clauses of a query start, outside of parentheses.
+#[derive(Debug, Default, PartialEq)]
+pub struct Clauses {
+    pub order: Option<usize>,
+    /// Also `offset` and `fetch`.
+    pub limit: Option<usize>,
+    /// `for update`
+    pub lock: Option<usize>,
+    pub returning: Option<usize>,
+}
+
+impl Clauses {
+    pub fn find(source: &str) -> Result<Self> {
+        let tokens = lex(source)?;
+        let mut clauses = Self::default();
+        let (mut depth, mut offset) = (0, 0);
+        let mut is_name = false;
+        for (at, token) in tokens.iter().enumerate() {
+            let start = offset;
+            offset += token.text.len();
+            if token.kind == Kind::Space {
+                continue;
+            }
+            // These words are names only here, as in `as limit` and `t.offset`.
+            let is_name = std::mem::replace(&mut is_name, token.text == "." || token.is_word("as"));
+            match token.text {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 || is_name {
+                continue;
+            }
+            let is = |words: &[&str]| words.iter().any(|word| token.is_word(word));
+            let is_order = || next(&tokens, at + 1).is_some_and(|at| tokens[at].is_word("by"));
+            let clause = match () {
+                () if is(&["order"]) && is_order() => &mut clauses.order,
+                () if is(&["limit", "offset", "fetch"]) => &mut clauses.limit,
+                () if is(&["for"]) => &mut clauses.lock,
+                () if is(&["returning"]) => &mut clauses.returning,
+                () => continue,
+            };
+            clause.get_or_insert(start);
+        }
+        Ok(clauses)
+    }
+}
+
 pub type ListStyle<'a> = dyn Fn(usize, &str) -> String + 'a;
 
 /// How to write what Postgres does not know.
@@ -139,7 +190,7 @@ impl Sql {
             nested: &|_, inner| format!("array({inner})"),
         });
         let mut found = NamedTable { name, found: false };
-        if let Some(statement) = parse(&text) {
+        if let Some(statement) = parse(&text.replace(SORT, "")) {
             let _ = statement.visit(&mut found);
         }
         found.found
@@ -166,6 +217,59 @@ impl Sql {
             }
         }
         Ok(())
+    }
+
+    /// This SQL without its lists of rows, because they do not change how many rows there are. The
+    /// parameters are those of `other`, which has all of them.
+    pub fn for_counting(&self, other: &Self) -> Self {
+        let mut sql = Self {
+            source: self.source.clone(),
+            pieces: Vec::new(),
+            params: other.params.clone(),
+            placeholders: Vec::new(),
+            nested: Vec::new(),
+        };
+        let position = |params: &[Param], name: &str| {
+            let found = params.iter().position(|param| param.name == name);
+            found.unwrap_or_default()
+        };
+        let param = |index: usize| position(&other.params, &self.params[index].name);
+        let field = |list: usize, index: usize| {
+            let name = &self.params[list].fields[index].name;
+            (
+                param(list),
+                position(&other.params[param(list)].fields, name),
+            )
+        };
+        let moved = |placeholder: usize| match self.placeholders[placeholder] {
+            Placeholder::Value(index) => Placeholder::Value(param(index)),
+            Placeholder::Sent(index) => Placeholder::Sent(param(index)),
+            Placeholder::Field(list, index) => {
+                let (list, index) = field(list, index);
+                Placeholder::Field(list, index)
+            }
+            Placeholder::FieldSent(list, index) => {
+                let (list, index) = field(list, index);
+                Placeholder::FieldSent(list, index)
+            }
+        };
+        for piece in &self.pieces {
+            let piece = match piece {
+                Piece::Nested(_) => Piece::Text("null".into()),
+                Piece::Placeholder(index) => Piece::Placeholder(sql.placeholder(moved(*index))),
+                Piece::Field { alias, placeholder } => Piece::Field {
+                    alias: alias.clone(),
+                    placeholder: sql.placeholder(moved(*placeholder)),
+                },
+                Piece::List { param: list, alias } => Piece::List {
+                    param: param(*list),
+                    alias: alias.clone(),
+                },
+                Piece::Text(_) | Piece::Name(_) => piece.clone(),
+            };
+            sql.pieces.push(piece);
+        }
+        sql
     }
 
     pub fn render(&self, style: &Style) -> String {
@@ -1074,6 +1178,68 @@ mod tests {
             text,
             params.map(|param| (param.name, param.optional)).collect(),
         )
+    }
+
+    #[test]
+    fn finds_the_last_clauses() {
+        let find = |source: &str| {
+            let clauses = Clauses::find(source).unwrap();
+            [
+                clauses.order,
+                clauses.limit,
+                clauses.lock,
+                clauses.returning,
+            ]
+            .map(|at| at.map(|at| source[at..].split_whitespace().next().unwrap().to_owned()))
+        };
+        let found =
+            |words: [&str; 4]| words.map(|word| (!word.is_empty()).then(|| word.to_owned()));
+        for (source, expected) in [
+            ("select 1", ["", "", "", ""]),
+            (
+                "select 'é' as x from t ORDER /* by */ BY 1 limit 3 for update",
+                ["ORDER", "limit", "for", ""],
+            ),
+            (
+                "select 1 order by 1 offset 2 limit 3",
+                ["order", "offset", "", ""],
+            ),
+            ("select 1 fetch first row only", ["", "fetch", "", ""]),
+            (
+                "select row_number() over (order by a) from (select 1 limit 2) t",
+                ["", "", "", ""],
+            ),
+            (
+                "select \"order\" by, 'limit', t.offset, 1 as limit -- order by 1\nfrom t",
+                ["", "", "", ""],
+            ),
+            (
+                "with x as (select 1 order by 1) select 1 union select 2 order by 1",
+                ["order", "", "", ""],
+            ),
+            ("delete from t returning id", ["", "", "", "returning"]),
+        ] {
+            assert_eq!(find(source), found(expected), "{source}");
+        }
+        let two = "select 1 order by 1 limit 2 offset 3";
+        assert_eq!(Clauses::find(two).unwrap().limit, two.find("limit"));
+    }
+
+    #[test]
+    fn counts_with_the_parameters_of_the_whole_query() {
+        let whole = "select array(select x, y from b where y = :first) as list from a where z = :second and w.sent limit :limit";
+        let whole = Sql::parse(whole).unwrap();
+        let part = Sql::parse(
+            "select array(select x, y from b where y = :first) as list from a where z = :second and w.sent",
+        );
+        let count = part.unwrap().for_counting(&whole);
+        assert_eq!(
+            typed(&count),
+            "select null as list from a where z = $1 and w.sent"
+        );
+        // The first placeholder is now the second parameter.
+        assert_eq!(count.placeholders, [Placeholder::Value(1)]);
+        assert_eq!(count.params.len(), 3);
     }
 
     #[test]

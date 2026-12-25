@@ -39,6 +39,13 @@ async fn users_sign_up_log_in_and_change_their_name(pool: PgPool) {
         (&json!("Anna"), &json!("ann@example.com"))
     );
     assert_eq!(me.get("password_hash"), None);
+
+    let res = TestClient::patch("http://localhost/api/me")
+        .bearer_auth(token)
+        .json(&json!({"name": "a".repeat(101)}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
 }
 
 #[sqlx::test]
@@ -49,9 +56,11 @@ async fn others_are_turned_away(pool: PgPool) {
         .await;
     assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));
 
-    let short = json!({"email": "bob@example.com", "password": "short", "name": "Bob"});
-    let (status, _) = post(&service, "/api/register", short).await;
+    let wrong = json!({"email": "bob@example.com", "password": "short", "name": " "});
+    let (status, body) = post(&service, "/api/register", wrong).await;
     assert_eq!(status, Some(StatusCode::BAD_REQUEST));
+    let fields = body["error"]["fields"].as_object().unwrap();
+    assert_eq!(fields.keys().collect::<Vec<_>>(), ["name", "password"]);
 
     let bob = json!({"email": "bob@example.com", "password": "correct horse", "name": "Bob"});
     post(&service, "/api/register", bob).await;

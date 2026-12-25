@@ -20,6 +20,18 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     dotenvy::dotenv().ok();
+    let command = env::args().nth(1);
+    match command.as_deref() {
+        None | Some("migrate") => {}
+        // `cargo run -- openapi > openapi.json`, e.g. to generate a client. It needs no database.
+        Some("openapi") => {
+            let pool = PgPool::connect_lazy("postgres://localhost")?;
+            println!("{}", api_docs(&api(pool)).to_pretty_json()?);
+            return Ok(());
+        }
+        Some(other) => return Err(format!("there is no command {other}").into()),
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -27,7 +39,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pool = PgPool::connect(&url).await?;
     sqlx::migrate!().run(&pool).await?;
     // `cargo run -- migrate` stops here, so that `salvo generate` sees the new tables.
-    if env::args().nth(1).as_deref() == Some("migrate") {
+    if command.is_some() {
         return Ok(());
     }
 
@@ -41,19 +53,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn service(pool: PgPool) -> Service {
+fn api(pool: PgPool) -> Router {
     let api = Router::with_path("api")
         .hoop(jwt_auth::jwt_auth)
         .push(auth::router(pool.clone()))
         .push(queries::router(pool));
-    let router = Router::new().push(api);
+    Router::new().push(api)
+}
 
+fn api_docs(router: &Router) -> OpenApi {
     let bearer = SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer));
-    let doc = OpenApi::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+    OpenApi::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
         .add_security_scheme("bearer", bearer)
-        .merge_router(&router);
+        .merge_router(router)
+}
+
+fn service(pool: PgPool) -> Service {
+    let router = api(pool);
+    let docs = api_docs(&router);
     let router = router
-        .push(doc.into_router("/openapi.json"))
+        .push(docs.into_router("/openapi.json"))
         .push(SwaggerUi::new("/openapi.json").into_router("/docs"));
     Service::new(router)
         .hoop(RequestId::new())

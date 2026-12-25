@@ -1,6 +1,7 @@
 //! `salvo generate`: turns SQL in `queries/*.toml` into structs, query functions, handlers and
 //! routers.
 
+mod draft;
 mod nullable;
 mod postgres;
 mod private;
@@ -21,11 +22,13 @@ use anyhow::{Context, Result};
 use semver::VersionReq;
 use serde::Serialize;
 
+use self::draft::Draft;
 use self::postgres::{Database, Problem};
 use self::private::Rules;
-use self::query_file::{QueryFile, Route, Source};
+use self::query_file::{Defaults, QueryFile, Route, Source};
 use self::render::{MARKER, Schemas, Settings};
 use self::typed::Typed;
+pub use self::types::Limits;
 use self::types::{Enums, RustType};
 use super::add::{self, FileChange, declare_module, file_changes, relative, rust_path};
 use super::config::{Config, Installed};
@@ -41,17 +44,21 @@ const SALVO_VERSIONS: &str = ">=2.0.0-rc.3, <3";
 
 pub const EXAMPLES: &str = include_str!("examples.toml");
 
-const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queries/users.toml`:
+const HELP: &str = r#"For a new table, `salvo generate --table users` writes `queries/users.toml` with five
+routes: list, get, create, update and delete. It follows the settings below, so set those up first. Then change the file
+as you like, and run `salvo generate` after every change.
+
+Each file in `queries/` becomes one Rust module. In `queries/users.toml`:
 
   [list_users]
-  summary = "Finds users by name, newest first"
+  summary = "Finds users by name"
   route = "GET /users"
-  returns = "many"
+  returns = "page"
   row = "User"
+  sort = ["-id", "name"]
   sql = '''
   select id, name, bio from users
   where :keyword?::text is null or name ilike '%' || :keyword || '%'
-  order by id desc limit least(coalesce(:limit?, 20), 100)
   '''
 
   [create_user]
@@ -59,6 +66,7 @@ const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queri
   returns = "one"
   row = "User"
   params.id = "uuidv7"
+  check.name = { min = 1, max = 100 }
   sql = "insert into users (id, name, bio) values (:id, :name, :bio?) returning id, name, bio"
 
   [update_user]
@@ -71,8 +79,8 @@ const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queri
 What the client sends and gets is exactly what the SQL names. A parameter or column that is not there does not
 exist for the client, and other fields in the request are ignored.
 
-Joins, lists and batches. `salvo generate --examples` prints complete queries for all of this: reading from several
-tables, creating, updating, upserting and deleting many rows, and saving a row together with its children.
+Joins, lists and batches. `salvo generate --examples` prints complete queries for all of this: pages, reading from
+several tables, creating, updating, upserting and deleting many rows, and saving a row together with its children.
   u.id as "author.id", u.name as "author.name"
            An object `author`. After a left join it is null when there is no such row. Select a column that is
            never null otherwise, such as the id, or nobody can tell.
@@ -97,15 +105,26 @@ Keys:
            ask with `:bio.sent` whether there was one, as above.
            In a route, the columns that it returns need names: `*` and whole rows, as in `json_agg(posts)`, are
            refused, unless they come from a subquery that has the names.
-  returns  "one" (404 without a row) or "many". When the SQL returns no columns, "count" answers how many rows
-           changed, as in {"count": 2}. Without `returns` the route then answers 204, or 404 when it has a parameter
-           in the path and no row matched. With a list of objects it is always 204, use "count" to tell.
+  returns  "one" (404 without a row), "many", or "page". When the SQL returns no columns, "count" answers how many
+           rows changed, as in {"count": 2}. Without `returns` the route then answers 204, or 404 when it has a
+           parameter in the path and no row matched. With a list of objects it is always 204, use "count" to tell.
+           "page" answers {"items": […], "total": 57} for ?page=2&size=50. It adds `limit` and `offset` to the SQL.
+           A page has 20 rows and at most 100, unless `page = { size = 50, max = 500 }` says something else.
+  sort     Columns of the result that the client can sort by: `sort = ["-id", "name"]` allows ?sort=name and
+           ?sort=-name, which is descending. The first is the default, and the others end with it, so start with
+           something unique. It writes the `order by`, null comes last. For "page" and "many".
+  check    What the client may send, else the route answers 400 and names the field. `check.title = { min = 1, max = 200 }`
+           is about the characters in a text, the items in a list, or the value of a number. In a list of objects,
+           `check.posts.max = 100` is for the list and `check.posts.title = { max = 200 }` for a field.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
   summary  What it does, for the function and the API docs.
   row      Name of the row struct. Queries in one file that return the same columns can share it.
   login    `login = true` makes the route answer 401 without a login, also when the SQL has no `:user_id`. The output of
            `salvo generate` says for each route whether it is "login" or "public".
+  hoops    Hoops for this route: `hoops = ["crate::auth::require_admin"]`, or calls like
+           "crate::hoops::rate_limit::per_minute(10)". At the top of a file, before the first query, they are for
+           all its routes. A hoop that turns someone down renders an answer and calls `ctrl.skip_rest()`.
   params   Only with a route: parameters that the client must not choose.
            "login"   the id of the user who is logged in, 401 without a login. Limits a query to the user's own
                      rows: `where id = :id and user_id = :user_id`
@@ -136,7 +155,11 @@ Settings in salvo.toml, all optional:
   # `params` for every query with a route, so that nobody forgets it. Set these two up first.
   [generate.params]
   user_id = "login"
-  tenant_id = "crate::auth::tenant_id""#;
+  tenant_id = "crate::auth::tenant_id"
+
+  # `check` for the body of every request that has such a field. `check.title = {}` in a query turns it off there.
+  [generate.check]
+  title = { min = 1, max = 200 }"#;
 
 #[derive(clap::Args, Debug)]
 #[command(after_long_help = HELP)]
@@ -147,9 +170,13 @@ pub struct Args {
     /// Postgres database with the current schema [default: DATABASE_URL, also from .env]
     #[arg(long, value_name = "URL")]
     database_url: Option<String>,
-    /// Print complete queries for joins, lists and batches, with the JSON that clients send and
-    /// get
-    #[arg(long, conflicts_with_all = ["check", "database_url", "json"])]
+    /// Write a query file for this table first: list, get, create, update and delete. Can be used
+    /// several times
+    #[arg(long, value_name = "NAME", conflicts_with = "check")]
+    table: Vec<String>,
+    /// Print complete queries for pages, joins, lists and batches, with the JSON that clients send
+    /// and get
+    #[arg(long, conflicts_with_all = ["check", "database_url", "table", "json"])]
     pub examples: bool,
     /// Print the result as JSON
     #[arg(long)]
@@ -183,6 +210,27 @@ struct Generated {
     /// Whether the route answers 401 without a login. Only for a route.
     #[serde(skip_serializing_if = "Option::is_none")]
     login: Option<bool>,
+    /// Hoops of its own and of its file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hoops: Vec<String>,
+}
+
+impl Generated {
+    /// Who may use the route: `login, require_admin`
+    fn access(&self) -> String {
+        let login = (self.login == Some(true)).then_some("login");
+        let hoops = self.hoops.iter().map(|hoop| {
+            let path = hoop.split('(').next().unwrap_or(hoop);
+            let start = path.rfind("::").map_or(0, |at| at + 2);
+            &hoop[start..]
+        });
+        let all: Vec<_> = login.into_iter().chain(hoops).collect();
+        if all.is_empty() {
+            "public".into()
+        } else {
+            all.join(", ")
+        }
+    }
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -199,24 +247,50 @@ pub fn run(args: &Args) -> Result<Report> {
     }
     let workspace = Workspace::load(&root)?;
     let package = workspace.package(&config.package)?;
-    let defaults = defaults(&config)?;
+    let defaults = Defaults {
+        sources: default_sources(&config)?,
+        checks: config.generate.check.clone(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut written = Written::default();
+    if !args.table.is_empty() {
+        let url = database_url(args, &root, package)?;
+        for (path, text) in runtime.block_on(drafts(&args.table, &url, &root, &config))? {
+            written.write(path, &text)?;
+        }
+    }
     let files = read_files(&root, &config, &defaults)?;
     let url = database_url(args, &root, package)?;
     let mut enums = Enums::new();
-    let typed = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(describe(&files, &url, &config.generate.private, &mut enums))?;
+    let typed = runtime.block_on(describe(&files, &url, &config.generate.private, &mut enums))?;
 
     let mut plan = Plan::default();
     let mut added = Vec::new();
     let mut next = Vec::new();
+    if !args.table.is_empty() {
+        next.push(format!(
+            "Read the new files in {}/ and change what does not fit: who may use a route, which columns it takes and \
+             returns, and what clients can sort by. Then run `salvo generate` again.",
+            config.generate.queries
+        ));
+    }
     let has_routes = files
         .iter()
         .any(|file| file.queries.iter().any(|query| query.route.is_some()));
     let error_module = match config.modules.get(ERROR_MODULE) {
         _ if !has_routes => None,
-        Some(installed) => Some(module_path(&root, package, installed)?),
+        Some(installed) => {
+            let source = std::fs::read_to_string(root.join(&installed.path)).unwrap_or_default();
+            if render::has_checks(typed.iter().flatten()) && !source.contains("InvalidFields") {
+                return Err(Failure::error(
+                    "OLD_MODULE",
+                    "checks and pages need `InvalidFields` in query-error. Run `salvo update query-error` to get it",
+                ));
+            }
+            Some(module_path(&root, package, installed)?)
+        }
         None => {
             let module = add::install(
                 &mut plan,
@@ -271,7 +345,7 @@ pub fn run(args: &Args) -> Result<Report> {
         next.extend(mounting_steps(&module, &settings, needs_login));
     }
 
-    let changes = file_changes(&plan, &root);
+    let mut changes = file_changes(&plan, &root);
     if args.check && !changes.is_empty() {
         let paths: Vec<_> = changes.into_iter().map(|change| change.path).collect();
         return Err(Failure::error(
@@ -280,6 +354,7 @@ pub fn run(args: &Args) -> Result<Report> {
         ));
     }
     plan.apply()?;
+    changes.splice(0..0, written.keep(&root));
     Ok(Report {
         status: if changes.is_empty() {
             Status::UpToDate
@@ -297,6 +372,10 @@ pub fn run(args: &Args) -> Result<Report> {
                         .as_ref()
                         .map(|route| format!("{} {}", route.method, route.path)),
                     login: query.route.is_some().then(|| query.needs_login()),
+                    hoops: match &query.route {
+                        Some(_) => file.hoops.iter().chain(&query.hoops).cloned().collect(),
+                        None => Vec::new(),
+                    },
                 })
             })
             .collect(),
@@ -307,17 +386,88 @@ pub fn run(args: &Args) -> Result<Report> {
     })
 }
 
-/// Names under `[generate.params]` that nothing uses are likely misspelled, and then clients choose
-/// the value.
-fn unused(defaults: &BTreeMap<String, Source>, files: &[QueryFile]) -> Vec<String> {
-    let queries = || files.iter().flat_map(|file| &file.queries);
-    defaults
-        .keys()
-        .filter(|name| {
-            !queries().any(|query| query.sql.params.iter().any(|param| param.name == **name))
-        })
-        .map(|name| {
-            format!("No query uses `:{name}`, which is under [generate.params] in salvo.toml. Check its spelling.")
+/// Query files that go away again when something fails later.
+#[derive(Default)]
+struct Written {
+    paths: Vec<PathBuf>,
+}
+
+impl Written {
+    fn write(&mut self, path: PathBuf, text: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::File::create_new(&path)?.write_all(text.as_bytes())?;
+        self.paths.push(path);
+        Ok(())
+    }
+
+    fn keep(&mut self, root: &Path) -> Vec<FileChange> {
+        let paths = std::mem::take(&mut self.paths);
+        let change = |path: PathBuf| FileChange {
+            path: relative(root, &path),
+            action: "create",
+        };
+        paths.into_iter().map(change).collect()
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The query files for new tables, by their path.
+async fn drafts(
+    tables: &[String],
+    url: &str,
+    root: &Path,
+    config: &Config,
+) -> Result<Vec<(PathBuf, String)>> {
+    let context = draft::Context {
+        private: &config.generate.private,
+        params: config.generate.params.keys().map(String::as_str).collect(),
+        has_login: config.generate.login.is_some() || config.modules.contains_key("jwt-auth"),
+    };
+    let mut database = Database::connect(url).await?;
+    let mut drafts: Vec<(PathBuf, String)> = Vec::new();
+    for table in tables {
+        let draft = Draft::new(table, &mut database, &context).await?;
+        let path = root
+            .join(&config.generate.queries)
+            .join(format!("{}.toml", draft.name));
+        if path.exists() || drafts.iter().any(|(other, _)| *other == path) {
+            return Err(Failure::error(
+                "FILE_EXISTS",
+                format!(
+                    "{} already exists. Nothing was changed. `--table` only writes the first version of a query file",
+                    relative(root, &path)
+                ),
+            ));
+        }
+        drafts.push((path, draft.text));
+    }
+    Ok(drafts)
+}
+
+/// Names in the settings that nothing uses are likely misspelled, and then clients choose the value
+/// or send what they like.
+fn unused(defaults: &Defaults, files: &[QueryFile]) -> Vec<String> {
+    let queries = files.iter().flat_map(|file| &file.queries);
+    let params = queries.flat_map(|query| &query.sql.params);
+    let params: Vec<_> = params
+        .flat_map(|param| param.fields.iter().chain([param]))
+        .collect();
+    let sources = defaults.sources.keys().map(|name| (name, "params"));
+    let checks = defaults.checks.keys().map(|name| (name, "check"));
+    sources
+        .chain(checks)
+        .filter(|(name, _)| !params.iter().any(|param| param.name.eq_ignore_ascii_case(name)))
+        .map(|(name, table)| {
+            format!("No query uses `:{name}`, which is under [generate.{table}] in salvo.toml. Check its spelling.")
         })
         .collect()
 }
@@ -366,7 +516,7 @@ fn invalid_settings(problem: impl Display) -> anyhow::Error {
 }
 
 /// Where parameters come from unless a query says something else.
-fn defaults(config: &Config) -> Result<BTreeMap<String, Source>> {
+fn default_sources(config: &Config) -> Result<BTreeMap<String, Source>> {
     let read = |(name, text): (&String, &String)| {
         let problem = match Source::parse(text) {
             Ok(Source::Uuidv7) => format!(
@@ -381,11 +531,7 @@ fn defaults(config: &Config) -> Result<BTreeMap<String, Source>> {
     config.generate.params.iter().map(read).collect()
 }
 
-fn read_files(
-    root: &Path,
-    config: &Config,
-    defaults: &BTreeMap<String, Source>,
-) -> Result<Vec<QueryFile>> {
+fn read_files(root: &Path, config: &Config, defaults: &Defaults) -> Result<Vec<QueryFile>> {
     let directory = root.join(&config.generate.queries);
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&directory)
         .into_iter()
@@ -772,12 +918,7 @@ impl Display for Report {
         for query in &self.queries {
             write!(f, "\n  {}", query.function)?;
             if let Some(route) = &query.route {
-                let access = if query.login == Some(true) {
-                    "login"
-                } else {
-                    "public"
-                };
-                write!(f, "  {route}  ({access})")?;
+                write!(f, "  {route}  ({})", query.access())?;
             }
         }
         if !self.files.is_empty() {

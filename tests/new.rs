@@ -30,7 +30,7 @@ fn salvo_in(root: &TempDir, args: &[&str]) -> Value {
     json
 }
 
-fn cargo(root: &TempDir, args: &[&str], url: &str) {
+fn cargo(root: &TempDir, args: &[&str], url: &str) -> String {
     let output = Command::new("cargo")
         .args(args)
         .current_dir(root.path().join("my-api"))
@@ -42,6 +42,7 @@ fn cargo(root: &TempDir, args: &[&str], url: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}\n{log}");
     assert!(!log.contains("warning: "), "{log}");
+    stdout.into_owned()
 }
 
 #[test]
@@ -215,6 +216,19 @@ fn what_is_there_already_stays_as_it_is() {
 fn a_new_project_compiles_without_a_database() {
     let (root, _) = create();
     cargo(&root, &["check", "--tests"], "");
+
+    // The API description is there without a server and without settings.
+    std::fs::remove_file(root.path().join("my-api/.env")).unwrap();
+    let docs = cargo(&root, &["run", "--", "openapi"], "");
+    let docs: Value = serde_json::from_str(&docs).unwrap();
+    assert_eq!(
+        docs["paths"]["/api/me"]["get"]["security"][0],
+        serde_json::json!({"bearer": []})
+    );
+    assert_eq!(
+        docs["components"]["schemas"]["UpdateMeBody"]["properties"]["name"]["maxLength"],
+        100
+    );
 }
 
 #[test]
@@ -233,7 +247,8 @@ fn a_new_project_works() {
     write(
         root.path(),
         "my-api/migrations/0002_notes.sql",
-        "create table notes (id uuid primary key, user_id uuid not null references users, title text not null);\n",
+        "create table notes (id uuid primary key, user_id uuid not null references users, title text not null);\n\
+         create table books (id uuid primary key, user_id uuid not null references users, name text not null);\n",
     );
     cargo(&root, &["run", "--", "migrate"], &url);
     write(
@@ -241,8 +256,13 @@ fn a_new_project_works() {
         "my-api/queries/notes.toml",
         "[list_notes]\nroute = 'GET /notes'\nreturns = 'many'\n\
          sql = 'select id, title from notes where user_id = :user_id'\n\n\
-         [clear_notes]\nroute = 'DELETE /notes'\nlogin = true\nsql = 'delete from notes'\n",
+         [clear_notes]\nroute = 'DELETE /notes'\nlogin = true\nsql = 'delete from notes'\n\
+         hoops = ['crate::hoops::rate_limit::per_minute(2)']\n",
     );
+    salvo_in(&root, &["add", "rate-limit"]);
+    let args = ["generate", "--table", "books", "--database-url", &url];
+    let next = salvo_in(&root, &args)["next"].to_string();
+    assert!(next.contains("Read the new files in queries/"), "{next}");
     let report = salvo_in(&root, &["generate", "--database-url", &url]);
     assert_eq!(report["dependencies"], serde_json::json!([]));
     assert_eq!(report["next"], serde_json::json!([]));
@@ -251,7 +271,10 @@ fn a_new_project_works() {
            let service = crate::service(pool);\n    \
            let res = TestClient::get(\"http://localhost/api/notes\").send(&service).await;\n    \
            assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));\n    \
-           let res = TestClient::delete(\"http://localhost/api/notes\").send(&service).await;\n    \
+           for status in [StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS] {\n        \
+           let res = TestClient::delete(\"http://localhost/api/notes\").send(&service).await;\n        \
+           assert_eq!(res.status_code, Some(status));\n    }\n    \
+           let res = TestClient::get(\"http://localhost/api/books\").send(&service).await;\n    \
            assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));\n}\n";
     write(root.path(), "my-api/src/tests.rs", &tests);
     cargo(&root, &["test", "tests::"], &url);

@@ -1,4 +1,4 @@
-# Joins, lists and batches for `salvo generate`, to copy into a file in `queries/`.
+# Pages, joins, lists and batches for `salvo generate`, to copy into a file in `queries/`.
 #
 # Each query is one statement, so either all of it happens or nothing, and it goes to Postgres once, however long the
 # list is. The JSON above a query is what the client sends (->) and gets (<-). The tables behind it:
@@ -25,6 +25,34 @@
 # inserts go through the list in order. Keep each `order by` when you copy them.
 #
 # A field in the `select` of a subquery is text for Postgres, unless you write its type there: `p.id::uuid`.
+
+
+# ---- Pages ----
+
+# `returns = "page"` adds the `limit` and `offset` and counts the rows on all pages. The first name in `sort` is the
+# default, and the others end with it, so start with something unique such as the id. `-` is descending.
+# -> ?keyword=salvo&sort=-title&page=2&size=50
+# <- {"items": [{"id": "…", "title": "…"}], "total": 57}
+[search_posts]
+route = "GET /posts/search"
+returns = "page"
+sort = ["-id", "title"]
+sql = '''
+select id, title from posts
+where (:keyword?::text is null or title ilike '%' || :keyword || '%')
+  and (:tag?::text is null or :tag = any(tags))
+'''
+
+# For a list that grows while one scrolls: the client sends the last id that it has. This is fast however far down, and
+# new posts do not move the others. There is no total, and fewer than 20 mean that this was the end.
+# -> ?before=…
+# <- [{"id": "…", "title": "…"}]
+[older_posts]
+route = "GET /posts/older"
+returns = "many"
+sql = '''
+select id, title from posts where :before?::uuid is null or id < :before order by id desc limit 20
+'''
 
 
 # ---- Read from several tables ----
@@ -85,12 +113,15 @@ from own join :posts p on p.id = own.id
 where t.id = own.id
 '''
 
-# Another table decides what may be changed: the author of a post edits comments that others wrote.
+# Another table decides what may be changed: the author of a post edits comments that others wrote. A list that is too
+# long, or a body that is empty or too long, answers 400 and says which one.
 # -> {"comments": [{"id": "…", "body": "…"}]}
 [edit_comments]
 route = "PATCH /comments/batch"
 returns = "count"
 params.user_id = "login"
+check.comments.max = 100
+check.comments.body = { min = 1, max = 2000 }
 sql = '''
 with own as (
   select t.id from comments t join posts p on p.id = t.post_id

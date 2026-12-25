@@ -58,6 +58,23 @@ pub struct Table {
     pub columns: Vec<(String, bool)>,
 }
 
+/// What a query file for a table needs to know.
+pub struct ColumnInfo {
+    pub name: String,
+    pub info: PgTypeInfo,
+    pub not_null: bool,
+    /// Also when it counts up by itself.
+    pub has_default: bool,
+    /// The expression, if there is one that a query can use too.
+    pub default: Option<String>,
+    /// Nothing else can set it.
+    pub is_generated: bool,
+    /// Part of the primary key.
+    pub is_key: bool,
+    /// For `varchar(200)`.
+    pub max_length: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableColumn {
     pub schema: String,
@@ -155,6 +172,57 @@ impl Database {
                     name,
                 };
                 ((relation.0, number), (column, not_null))
+            })
+            .collect())
+    }
+
+    /// The columns of a table, in their order. Empty if there is no such table.
+    pub async fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+        type Row = (String, bool, bool, Option<String>, bool, bool, Option<i32>);
+        // The name may need quotes, like that of a table called `order`.
+        let rows: Vec<Row> = sqlx::query_as(
+            "select attname::text, attnotnull, atthasdef or attidentity <> '', \
+             pg_catalog.pg_get_expr(adbin, adrelid), attgenerated <> '' or attidentity = 'a', \
+             exists (select from pg_catalog.pg_index where indrelid = attrelid and indisprimary and attnum = any(indkey)), \
+             case when atttypid = any('{varchar,bpchar}'::regtype[]) and atttypmod > 4 then atttypmod - 4 end \
+             from pg_catalog.pg_attribute \
+             left join pg_catalog.pg_attrdef on adrelid = attrelid and adnum = attnum \
+             where attnum > 0 and not attisdropped \
+             and attrelid = coalesce(to_regclass($1), to_regclass(quote_ident($1))) order by attnum",
+        )
+        .bind(table)
+        .fetch_all(&mut self.connection)
+        .await
+        .or_else(|error| match error.as_database_error() {
+            // Not a name at all.
+            Some(_) => Ok(Vec::new()),
+            None => Err(error),
+        })?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name: String = sqlx::query_scalar(
+            "select coalesce(to_regclass($1), to_regclass(quote_ident($1)))::text",
+        )
+        .bind(table)
+        .fetch_one(&mut self.connection)
+        .await?;
+        let text = AssertSqlSafe(format!("select * from {name}")).into_sql_str();
+        let statement: PgStatement = (&mut self.connection).prepare(text).await?;
+        let columns = rows.into_iter().zip(statement.columns());
+        Ok(columns
+            .map(|(row, column)| {
+                let (name, not_null, has_default, default, is_generated, is_key, max_length) = row;
+                ColumnInfo {
+                    name,
+                    info: column.type_info().clone(),
+                    not_null,
+                    has_default,
+                    default,
+                    is_generated,
+                    is_key,
+                    max_length,
+                }
             })
             .collect())
     }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use sqlx::TypeInfo;
 use sqlx::postgres::{PgTypeInfo, PgTypeKind};
 
@@ -60,6 +61,177 @@ pub struct Field {
     pub clearable: bool,
     /// A private column, which is there for Rust code and not for clients.
     pub hidden: bool,
+    /// What a request may have in it.
+    pub limits: Limits,
+}
+
+/// How long a text or a list may be, or how big a number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub min: Option<Number>,
+    pub max: Option<Number>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(untagged, expecting = "expected a number")]
+pub enum Number {
+    Integer(i64),
+    Float(f64),
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(number) => number.fmt(f),
+            Self::Float(number) => number.fmt(f),
+        }
+    }
+}
+
+impl Number {
+    fn value(self) -> f64 {
+        match self {
+            #[allow(clippy::cast_precision_loss, reason = "only for comparisons")]
+            Self::Integer(number) => number as f64,
+            Self::Float(number) => number,
+        }
+    }
+
+    /// As a Rust literal of this type. `None` if it has no such value.
+    fn literal(self, ty: &RustType) -> Option<String> {
+        let within = |min: i64, max: i64| match self {
+            Self::Integer(number) if (min..=max).contains(&number) => Some(number.to_string()),
+            _ => None,
+        };
+        match ty {
+            RustType::I16 => within(i16::MIN.into(), i16::MAX.into()),
+            RustType::I32 => within(i32::MIN.into(), i32::MAX.into()),
+            RustType::I64 => within(i64::MIN, i64::MAX),
+            RustType::F32 | RustType::F64 => Some(format!("{:?}", self.value())),
+            RustType::Decimal => {
+                let text = self.to_string();
+                let scale = text.split_once('.').map_or(0, |(_, digits)| digits.len());
+                let digits: i64 = text.replace('.', "").parse().ok()?;
+                Some(format!("Decimal::new({digits}, {scale})"))
+            }
+            // How many characters or items.
+            _ => within(0, u32::MAX.into()),
+        }
+    }
+}
+
+impl Limits {
+    pub fn is_none(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+
+    /// Fails if a value of this type has no such limits.
+    pub fn check(self, ty: &RustType) -> Result<(), String> {
+        let is_number = match ty {
+            RustType::I16 | RustType::I32 | RustType::I64 | RustType::F32 | RustType::F64 => true,
+            RustType::Decimal => true,
+            RustType::String | RustType::Vec(_) => false,
+            _ => return Err("only texts, numbers and lists can have limits".into()),
+        };
+        for number in self.min.iter().chain(&self.max) {
+            if number.literal(ty).is_none() {
+                return Err(match ty {
+                    _ if is_number => format!("{number} does not fit into its type"),
+                    RustType::String => format!("{number} is not a number of characters"),
+                    _ => format!("{number} is not a number of items"),
+                });
+            }
+        }
+        match (self.min, self.max) {
+            (Some(min), Some(max)) if min.value() > max.value() => {
+                Err(format!("no value is at least {min} and at most {max}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `!(1..=5).contains(&value)` and the like. `None` if every value is fine.
+    pub fn violated(self, value: &str, is_reference: bool, ty: &RustType) -> Option<String> {
+        let literal = |number: Option<Number>| number.and_then(|number| number.literal(ty));
+        let (min, max) = (literal(self.min), literal(self.max));
+        match ty {
+            RustType::String => {
+                let min = min.filter(|min| min != "0").map(|min| match min.as_str() {
+                    // Spaces alone say nothing.
+                    "1" => format!("{value}.trim().is_empty()"),
+                    _ => format!("{value}.trim().chars().count() < {min}"),
+                });
+                let max = max.map(|max| format!("{value}.chars().count() > {max}"));
+                let parts: Vec<_> = min.into_iter().chain(max).collect();
+                (!parts.is_empty()).then(|| parts.join(" || "))
+            }
+            RustType::Vec(_) => match (min.filter(|min| min != "0"), max) {
+                (Some(min), Some(max)) => {
+                    Some(format!("!({min}..={max}).contains(&{value}.len())"))
+                }
+                (Some(min), None) if min == "1" => Some(format!("{value}.is_empty()")),
+                (Some(min), None) => Some(format!("{value}.len() < {min}")),
+                (None, Some(max)) => Some(format!("{value}.len() > {max}")),
+                (None, None) => None,
+            },
+            _ => {
+                let (star, and) = if is_reference { ("*", "") } else { ("", "&") };
+                match (min, max) {
+                    (Some(min), Some(max)) => {
+                        Some(format!("!({min}..={max}).contains({and}{value})"))
+                    }
+                    (Some(min), None) => Some(format!("{star}{value} < {min}")),
+                    (None, Some(max)) => Some(format!("{star}{value} > {max}")),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    /// For the client: `needs 1 to 200 characters`.
+    pub fn describe(self, ty: &RustType) -> String {
+        let range = match (self.min, self.max) {
+            (Some(min), Some(max)) if min == max => min.to_string(),
+            (Some(min), Some(max)) => format!("{min} to {max}"),
+            (Some(min), None) => format!("at least {min}"),
+            (None, Some(max)) => format!("at most {max}"),
+            (None, None) => String::new(),
+        };
+        let unit = match ty {
+            RustType::String => "character",
+            RustType::Vec(_) => "item",
+            _ if self.min.is_some() && self.max.is_some() && self.min != self.max => {
+                return format!("must be from {range}");
+            }
+            _ => return format!("must be {range}"),
+        };
+        let last = self.max.or(self.min);
+        let plural = if last == Some(Number::Integer(1)) {
+            ""
+        } else {
+            "s"
+        };
+        format!("needs {range} {unit}{plural}")
+    }
+
+    /// The same for the API docs. A decimal is text there.
+    pub fn documented(self, ty: &RustType) -> Vec<String> {
+        let (min, max) = match ty {
+            RustType::Decimal => return Vec::new(),
+            RustType::String => ("min_length", "max_length"),
+            RustType::Vec(_) => ("min_items", "max_items"),
+            _ => ("minimum", "maximum"),
+        };
+        let part = |name: &str, number: Option<Number>| {
+            let literal = number.and_then(|number| number.literal(ty))?;
+            Some(format!("{name} = {literal}"))
+        };
+        part(min, self.min)
+            .into_iter()
+            .chain(part(max, self.max))
+            .collect()
+    }
 }
 
 impl Field {
@@ -280,6 +452,93 @@ pub fn singular(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_say_what_is_wrong() {
+        let limits = |min: Option<i64>, max: Option<i64>| Limits {
+            min: min.map(Number::Integer),
+            max: max.map(Number::Integer),
+        };
+        let list = RustType::Vec(Box::new(RustType::String));
+        for (limits, ty, condition, problem) in [
+            (
+                limits(Some(1), Some(9)),
+                &RustType::String,
+                "v.trim().is_empty() || v.chars().count() > 9",
+                "needs 1 to 9 characters",
+            ),
+            (
+                limits(Some(2), None),
+                &RustType::String,
+                "v.trim().chars().count() < 2",
+                "needs at least 2 characters",
+            ),
+            (
+                limits(None, Some(1)),
+                &RustType::String,
+                "v.chars().count() > 1",
+                "needs at most 1 character",
+            ),
+            (
+                limits(Some(1), Some(9)),
+                &list,
+                "!(1..=9).contains(&v.len())",
+                "needs 1 to 9 items",
+            ),
+            (
+                limits(Some(1), None),
+                &list,
+                "v.is_empty()",
+                "needs at least 1 item",
+            ),
+            (
+                limits(Some(3), Some(3)),
+                &list,
+                "!(3..=3).contains(&v.len())",
+                "needs 3 items",
+            ),
+            (
+                limits(Some(1), Some(5)),
+                &RustType::I32,
+                "!(1..=5).contains(&v)",
+                "must be from 1 to 5",
+            ),
+            (
+                limits(None, Some(-5)),
+                &RustType::I64,
+                "v > -5",
+                "must be at most -5",
+            ),
+            (
+                limits(Some(5), None),
+                &RustType::Decimal,
+                "v < Decimal::new(5, 0)",
+                "must be at least 5",
+            ),
+            (
+                limits(Some(5), None),
+                &RustType::F64,
+                "v < 5.0",
+                "must be at least 5",
+            ),
+        ] {
+            assert_eq!(limits.check(ty), Ok(()));
+            assert_eq!(limits.violated("v", false, ty).as_deref(), Some(condition));
+            assert_eq!(limits.describe(ty), problem);
+        }
+        // At least nothing is no limit.
+        for ty in [&RustType::String, &list] {
+            assert_eq!(limits(Some(0), None).violated("v", false, ty), None);
+        }
+        let price = Limits {
+            min: Some(Number::Float(-0.05)),
+            max: None,
+        };
+        let condition = price.violated("v", true, &RustType::Decimal);
+        assert_eq!(condition.as_deref(), Some("*v < Decimal::new(-5, 2)"));
+        assert!(price.check(&RustType::I32).is_err());
+        assert!(limits(Some(1), None).check(&RustType::Uuid).is_err());
+    }
 
     #[test]
     fn a_list_has_items() {

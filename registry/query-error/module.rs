@@ -2,6 +2,8 @@
 //!
 //! The database's own message goes to the log and never to the client.
 
+use std::collections::BTreeMap;
+
 use salvo::http::{ParseError, StatusCode};
 use salvo::oapi::{Components, Content, Operation};
 use salvo::prelude::*;
@@ -12,6 +14,9 @@ use sqlx::postgres::PgDatabaseError;
 pub enum QueryError {
     /// The path, query string or body does not fit the query's parameters.
     InvalidRequest(ParseError),
+    /// Values that are not allowed: what is wrong, by the name of the field.
+    #[allow(dead_code, reason = "not every project has such a query")]
+    InvalidFields(BTreeMap<String, String>),
     /// The route needs a login.
     #[allow(dead_code, reason = "not every project has such a query")]
     Unauthorized,
@@ -52,6 +57,16 @@ impl QueryError {
                 "INVALID_REQUEST",
                 error.to_string(),
             ),
+            Self::InvalidFields(fields) => {
+                let problems = fields
+                    .iter()
+                    .map(|(name, problem)| format!("{name} {problem}"));
+                (
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_VALUE",
+                    problems.collect::<Vec<_>>().join(", "),
+                )
+            }
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHORIZED",
@@ -129,6 +144,9 @@ struct ErrorBody {
 struct ErrorDetail {
     code: &'static str,
     message: String,
+    /// What is wrong with each field, if that is known
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fields: Option<BTreeMap<String, String>>,
 }
 
 /// Change the JSON here if this project reports errors in another shape.
@@ -143,9 +161,17 @@ impl Scribe for QueryError {
             Self::Database(error) => tracing::debug!(%error, "query rejected"),
             _ => {}
         }
+        let fields = match self {
+            Self::InvalidFields(fields) => Some(fields),
+            _ => None,
+        };
         res.status_code(status);
         res.render(Json(ErrorBody {
-            error: ErrorDetail { code, message },
+            error: ErrorDetail {
+                code,
+                message,
+                fields,
+            },
         }));
     }
 }
@@ -201,6 +227,14 @@ mod tests {
     }
 
     #[handler]
+    async fn invalid() -> Result<(), QueryError> {
+        let problem = |name: &str| (name.to_owned(), "is too long".to_owned());
+        Err(QueryError::InvalidFields(
+            ["name", "title"].map(problem).into(),
+        ))
+    }
+
+    #[handler]
     async fn missing() -> Result<(), QueryError> {
         Err(QueryError::NotFound)
     }
@@ -211,6 +245,7 @@ mod tests {
             .push(Router::with_path("broken").get(broken))
             .push(Router::with_path("failed").get(failed))
             .push(Router::with_path("refused").get(refused))
+            .push(Router::with_path("invalid").get(invalid))
             .push(Router::with_path("missing").get(missing));
         let service = Service::new(router);
 
@@ -230,6 +265,15 @@ mod tests {
         assert_eq!(
             res.take_string().await.unwrap(),
             r#"{"error":{"code":"NO_CREDIT","message":"buy more"}}"#
+        );
+
+        let mut res = TestClient::get("http://127.0.0.1/invalid")
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            res.take_string().await.unwrap(),
+            r#"{"error":{"code":"INVALID_VALUE","message":"name is too long, title is too long","fields":{"name":"is too long","title":"is too long"}}}"#
         );
 
         let res = TestClient::get("http://127.0.0.1/missing")
