@@ -45,6 +45,10 @@ fn main() -> ExitCode {
             report_with(args.json, new::run(&args), look_up)
         }
         SubCommand::Init(args) => report(args.json, init::run(&args)),
+        SubCommand::Generate(args) if args.examples => {
+            print!("{}", generate::EXAMPLES);
+            ExitCode::SUCCESS
+        }
         SubCommand::Generate(args) => report(args.json, generate::run(&args)),
         SubCommand::List(args) => report(args.json, list::run(&args)),
         SubCommand::Add(args) => report(args.json, add::run(&args)),

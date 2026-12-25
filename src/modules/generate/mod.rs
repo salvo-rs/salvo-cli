@@ -8,6 +8,7 @@ mod query_file;
 mod render;
 mod sql;
 mod trace;
+mod typed;
 mod types;
 
 use std::collections::BTreeMap;
@@ -20,10 +21,11 @@ use anyhow::{Context, Result};
 use semver::VersionReq;
 use serde::Serialize;
 
-use self::postgres::Database;
+use self::postgres::{Database, Problem};
 use self::private::Rules;
 use self::query_file::{QueryFile, Route, Source};
-use self::render::{MARKER, Schemas, Settings, Typed};
+use self::render::{MARKER, Schemas, Settings};
+use self::typed::Typed;
 use self::types::{Enums, RustType};
 use super::add::{self, FileChange, declare_module, file_changes, relative, rust_path};
 use super::config::{Config, Installed};
@@ -36,6 +38,8 @@ use super::{Failure, Outcome, declare, dependencies, env_file};
 const ERROR_MODULE: &str = "query-error";
 
 const SALVO_VERSIONS: &str = ">=2.0.0-rc.3, <3";
+
+pub const EXAMPLES: &str = include_str!("examples.toml");
 
 const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queries/users.toml`:
 
@@ -67,30 +71,55 @@ const HELP: &str = r#"Each file in `queries/` becomes one Rust module. In `queri
 What the client sends and gets is exactly what the SQL names. A parameter or column that is not there does not
 exist for the client, and other fields in the request are ignored.
 
+Joins, lists and batches. `salvo generate --examples` prints complete queries for all of this: reading from several
+tables, creating, updating, upserting and deleting many rows, and saving a row together with its children.
+  u.id as "author.id", u.name as "author.name"
+           An object `author`. After a left join it is null when there is no such row. Select a column that is
+           never null otherwise, such as the id, or nobody can tell.
+  array(select c.id, c.body from comments c where …) as comments
+           A list of objects. It has to be a column of the result itself. With one column, as in
+           `array(select t.name …) as tags`, it is a list of plain values.
+  insert into posts (title, body) select p.title, p.body? from :posts p
+           `:posts` is a list of objects from the client, here {"posts": [{"title": "…", "body": "…"}]}. In the SQL it
+           is a table with the fields that the SQL names, for `from`, `join` and `using` in any statement. One
+           statement handles the whole list, so it is fast, and either all of it happens or nothing. The list
+           itself cannot be optional, a client that has nothing sends [].
+  where id = any(:ids)
+           A list of single values.
+  order by id for update
+           Requests that change many rows lock them in the same order this way, as in the examples. Otherwise two of
+           them can end in a deadlock, and one answers 409.
+A request with a list may have 1 MiB, others 64 KiB. The hoop `salvo::http::request::SecureMaxSize` changes that.
+
 Keys:
   sql      `:name` is a parameter, `:name?` one that may be left out and is then null. `coalesce(:name?, name)`
            keeps the old value then. It also does for a null in the JSON body, so to let clients clear a value,
            ask with `:bio.sent` whether there was one, as above.
            In a route, the columns that it returns need names: `*` and whole rows, as in `json_agg(posts)`, are
            refused, unless they come from a subquery that has the names.
-  returns  "one" (404 without a row) or "many". Leave it out when the SQL returns no columns: the route then
-           answers 204, or 404 when it has a parameter in the path and no row matched.
+  returns  "one" (404 without a row) or "many". When the SQL returns no columns, "count" answers how many rows
+           changed, as in {"count": 2}. Without `returns` the route then answers 204, or 404 when it has a parameter
+           in the path and no row matched. With a list of objects it is always 204, use "count" to tell.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
   summary  What it does, for the function and the API docs.
   row      Name of the row struct. Queries in one file that return the same columns can share it.
+  login    `login = true` makes the route answer 401 without a login, also when the SQL has no `:user_id`. The output of
+           `salvo generate` says for each route whether it is "login" or "public".
   params   Only with a route: parameters that the client must not choose.
            "login"   the id of the user who is logged in, 401 without a login. Limits a query to the user's own
                      rows: `where id = :id and user_id = :user_id`
-           "uuidv7"  a new id
+           "uuidv7"  a new id. For each object in a list: `params.posts.id = "uuidv7"`
            a path    a function of yours, e.g. "crate::auth::tenant_id". It is a `fn(&Depot) -> Option<T>`,
                      and none means 401
            "client"  the client may choose, although [generate.params] in salvo.toml says something else
   allow_private  Columns that this route returns although they are private in salvo.toml.
 
-Types come from the database in DATABASE_URL, which needs the current schema. Queries are prepared
-there but never executed. End a column alias with `!` or `?` to overrule whether it can be null, as in
-`sum(price) as "total!"`. An array becomes a `Vec<T>` and must not contain null: collect with
+Types come from the database in DATABASE_URL. It needs the current tables, which `salvo generate` does not create: write
+them in `migrations/0001_<name>.sql` and run `cargo run -- migrate` in a project from `salvo new`, elsewhere
+`sqlx migrate run` from sqlx-cli, or `sqlx::migrate!().run(&pool)` in `main`. Queries are prepared there but never
+executed. `numeric` is text in JSON, "9.99", so that no digit gets lost. End a column alias with `!` or `?` to overrule
+whether it can be null, as in `sum(price) as "total!"`. An array becomes a `Vec<T>` and must not contain null: collect with
 `array_agg(x) filter (where x is not null)`. In a slice, put a space between the colon and a
 parameter: `tags[1: :last]`.
 
@@ -118,6 +147,10 @@ pub struct Args {
     /// Postgres database with the current schema [default: DATABASE_URL, also from .env]
     #[arg(long, value_name = "URL")]
     database_url: Option<String>,
+    /// Print complete queries for joins, lists and batches, with the JSON that clients send and
+    /// get
+    #[arg(long, conflicts_with_all = ["check", "database_url", "json"])]
+    pub examples: bool,
     /// Print the result as JSON
     #[arg(long)]
     pub json: bool,
@@ -147,6 +180,9 @@ struct Generated {
     /// E.g. `users::list_users`.
     function: String,
     route: Option<String>,
+    /// Whether the route answers 401 without a login. Only for a route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<bool>,
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -199,21 +235,24 @@ pub fn run(args: &Args) -> Result<Report> {
     let uses_login = typed
         .iter()
         .flatten()
-        .any(|typed| typed.uses(&Source::Login));
+        .any(|typed| typed.query.login || typed.uses(&Source::Login));
+    let bearer = config.generate.login.is_none() && config.modules.contains_key("jwt-auth");
+    let login_type = typed.iter().flatten().find_map(Typed::login_type);
     let settings = Settings {
+        login_type: login_type.or_else(|| bearer.then(|| "String".to_owned())),
         error_module,
         login: uses_login
             .then(|| login(&root, &config, package))
             .transpose()?,
-        bearer: config.generate.login.is_none() && config.modules.contains_key("jwt-auth"),
+        bearer,
         schemas: Schemas::new(&files, &typed, &enums),
     };
 
     let output = package.directory().join(&config.generate.output);
     let code = render(&files, &typed, &enums, &config, &settings)?;
     write_code(&mut plan, &root, package, &output, code)?;
-    let used = typed.iter().flatten().flat_map(Typed::types);
-    let crates = require_crates(&mut plan, &workspace, package, used, has_routes)?;
+    let queries: Vec<_> = typed.iter().flatten().collect();
+    let crates = require_crates(&mut plan, &workspace, package, &queries, has_routes)?;
     // The error module needs some of the same crates, with fewer features.
     let name = |text: &String| text.split(' ').next().map(str::to_owned);
     added.retain(|old| !crates.iter().any(|new| name(new) == name(old)));
@@ -257,6 +296,7 @@ pub fn run(args: &Args) -> Result<Report> {
                         .route
                         .as_ref()
                         .map(|route| format!("{} {}", route.method, route.path)),
+                    login: query.route.is_some().then(|| query.needs_login()),
                 })
             })
             .collect(),
@@ -295,7 +335,8 @@ fn mounting_steps(module: &str, settings: &Settings, needs_login: bool) -> [Stri
         format!(
             "Mount the routes with `.push({module}::router(pool))`, after \
              `let pool = sqlx::PgPool::connect(&std::env::var(\"DATABASE_URL\")?).await?;`. \
-             The tables have to exist, `salvo generate` does not run migrations."
+             The tables have to exist, `salvo generate` does not run migrations. Routes marked (public) need no login, \
+             `login = true` in the query changes that."
         ),
         format!(
             "Handlers of your own can call the functions in `{module}` and return `{}::QueryError` too. They get the \
@@ -456,14 +497,12 @@ async fn describe<'a>(
     for file in files {
         let mut queries = Vec::new();
         for query in &file.queries {
-            let result = database.describe(&query.sql).await?;
-            let result = result.and_then(|description| {
-                let typed = Typed::new(query, &description, enums)?;
-                Ok(typed.hide(&rules.check(query, &description)?))
-            });
-            match result {
+            match Typed::new(query, &mut database, &rules, enums).await {
                 Ok(query) => queries.push(query),
-                Err(problem) => problems.push(format!("{} [{}]: {problem}", file.path, query.name)),
+                Err(Problem::Query(problem)) => {
+                    problems.push(format!("{} [{}]: {problem}", file.path, query.name));
+                }
+                Err(Problem::Database(error)) => return Err(error),
             }
         }
         typed.push(queries);
@@ -627,14 +666,14 @@ fn declare_output(plan: &mut Plan, package: &Package, parent: &Path, name: &str)
 }
 
 /// The crates that the generated code uses.
-fn require_crates<'a>(
+fn require_crates(
     plan: &mut Plan,
     workspace: &Workspace,
     package: &Package,
-    types: impl Iterator<Item = &'a RustType>,
+    queries: &[&Typed],
     has_routes: bool,
 ) -> Result<Vec<String>> {
-    let types: Vec<_> = types.collect();
+    let types: Vec<_> = queries.iter().flat_map(|typed| typed.types()).collect();
     let uses = |wanted: &[RustType]| types.iter().any(|ty| wanted.contains(ty));
     let time = uses(&[
         RustType::DateTime,
@@ -656,7 +695,8 @@ fn require_crates<'a>(
             if !found.features.iter().any(|feature| feature == "macros") {
                 sqlx.push("derive");
             }
-            sqlx.extend(json.then_some("json"));
+            let sends_json = queries.iter().any(|typed| typed.uses_json());
+            sqlx.extend((json || sends_json).then_some("json"));
         }
         Some(_) => {}
     }
@@ -732,7 +772,12 @@ impl Display for Report {
         for query in &self.queries {
             write!(f, "\n  {}", query.function)?;
             if let Some(route) = &query.route {
-                write!(f, "  {route}")?;
+                let access = if query.login == Some(true) {
+                    "login"
+                } else {
+                    "public"
+                };
+                write!(f, "  {route}  ({access})")?;
             }
         }
         if !self.files.is_empty() {

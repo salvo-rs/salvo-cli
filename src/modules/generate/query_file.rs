@@ -25,10 +25,12 @@ pub struct Query {
     pub summary: Option<String>,
     /// Name of the struct for a row. Queries that share it must return the same columns.
     pub row: Option<String>,
-    /// Parameters that do not come from the client.
+    /// Parameters that do not come from the client. `posts.id` for a field in a list.
     pub sources: BTreeMap<String, Source>,
     /// Private columns that clients of this route may see.
     pub allow_private: Vec<String>,
+    /// The route needs a login, also when the SQL does not ask who it is.
+    pub login: bool,
     pub sql: Sql,
 }
 
@@ -37,6 +39,8 @@ pub struct Query {
 pub enum Returns {
     One,
     Many,
+    /// How many rows changed.
+    Count,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,10 +84,23 @@ struct Entry {
     returns: Option<Returns>,
     row: Option<String>,
     #[serde(default)]
-    params: BTreeMap<String, String>,
+    params: BTreeMap<String, Setting>,
     #[serde(default)]
     allow_private: Vec<String>,
+    #[serde(default)]
+    login: bool,
     sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected text like \"login\", or `params.posts.id = \"uuidv7\"` for a list"
+)]
+enum Setting {
+    Value(String),
+    /// For the fields of a list.
+    Fields(BTreeMap<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,9 +320,18 @@ impl Query {
         let route = entry.route.as_deref().map(Route::parse).transpose()?;
         let sql = Sql::parse(&entry.sql)?;
         let mut sources = BTreeMap::new();
-        for (name, source) in entry.params {
-            let source = Source::parse(&source).with_context(|| format!("params.{name}"))?;
-            sources.insert(name, source);
+        for (name, setting) in entry.params {
+            let settings = match setting {
+                Setting::Value(source) => vec![(name, source)],
+                Setting::Fields(fields) => fields
+                    .into_iter()
+                    .map(|(field, source)| (format!("{name}.{field}"), source))
+                    .collect(),
+            };
+            for (name, source) in settings {
+                let source = Source::parse(&source).with_context(|| format!("params.{name}"))?;
+                sources.insert(name, source);
+            }
         }
         let query = Self {
             name: name.to_owned(),
@@ -315,6 +341,7 @@ impl Query {
             row: entry.row,
             sources,
             allow_private: entry.allow_private,
+            login: entry.login,
             sql,
         };
         query.check()?;
@@ -323,10 +350,38 @@ impl Query {
 
     fn check(&self) -> Result<()> {
         let find = |name: &str| self.sql.params.iter().find(|param| param.name == name);
-        for name in self.sources.keys() {
-            if find(name).is_none() {
-                bail!("params.{name} is not used in the SQL as `:{name}`");
+        for (name, source) in &self.sources {
+            let Some((list, field)) = name.split_once('.') else {
+                match find(name) {
+                    None => bail!("params.{name} is not used in the SQL as `:{name}`"),
+                    Some(param) if param.is_list() => bail!(
+                        "`:{name}` is a list of objects. Set its fields, e.g. `params.{name}.id = \"uuidv7\"`"
+                    ),
+                    Some(_) => continue,
+                }
+            };
+            let mut fields = find(list).into_iter().flat_map(|param| &param.fields);
+            if !fields.any(|known| known.name == field) {
+                bail!("params.{name}: the SQL has no list `:{list}` with a field `{field}`");
             }
+            if source.is_caller() {
+                bail!(
+                    "params.{name} would be the same for every object in the list. \
+                     Use a parameter of its own in the SQL, e.g. `:{field}`"
+                );
+            }
+        }
+        let list = self.sql.params.iter().find(|param| param.is_list());
+        if let Some((list, route)) = list.zip(self.route.as_ref())
+            && !route.has_body()
+        {
+            bail!(
+                "`:{}` is a list of objects, which needs a JSON body. Use POST, PUT or PATCH",
+                list.name
+            );
+        }
+        if self.route.is_none() && self.login {
+            bail!("login only applies to a query with a route");
         }
         if self.route.is_none() && !self.sources.is_empty() {
             bail!(
@@ -337,6 +392,9 @@ impl Query {
             let Some(param) = find(name) else {
                 bail!("the path has {{{name}}}, but the SQL does not use `:{name}`");
             };
+            if param.is_list() {
+                bail!("`:{name}` is a list of objects, so it cannot be in the path");
+            }
             if param.optional {
                 bail!("`:{name}?` is part of the path, so it cannot be optional");
             }
@@ -362,14 +420,37 @@ impl Query {
 
     /// Applies the settings for all queries. Without a route the caller gives every value.
     pub fn apply(&mut self, defaults: &BTreeMap<String, Source>) -> Result<()> {
+        // Someone who writes `:USER_ID` means the same.
+        let default = |name: &str| {
+            let mut defaults = defaults.iter();
+            let found = defaults.find(|(other, _)| other.eq_ignore_ascii_case(name));
+            found.map(|(_, source)| source)
+        };
         if self.route.is_some() {
             for param in &self.sql.params {
                 let name = &param.name;
-                let Some(source) = defaults.get(name) else {
+                for field in param.fields.iter().map(|field| &field.name) {
+                    if default(field).is_some()
+                        && !self.sources.contains_key(&format!("{name}.{field}"))
+                    {
+                        bail!(
+                            "[generate.params] in salvo.toml says where `:{field}` comes from, but in the list \
+                             `:{name}` the client would choose it. Write `:{field}` instead, or \
+                             `params.{name}.{field} = \"client\"` if the client may choose it"
+                        );
+                    }
+                }
+                let Some(source) = default(name) else {
                     continue;
                 };
                 if self.sources.contains_key(name) {
                     continue;
+                }
+                if param.is_list() {
+                    bail!(
+                        "[generate.params] in salvo.toml says where `:{name}` comes from, but here it is a list. \
+                         Give the list another name"
+                    );
                 }
                 let choice =
                     format!("or write `params.{name} = \"client\"` if the client may choose it");
@@ -390,6 +471,11 @@ impl Query {
         }
         self.sources.retain(|_, source| *source != Source::Client);
         Ok(())
+    }
+
+    /// Whether the route answers 401 without a login.
+    pub fn needs_login(&self) -> bool {
+        self.login || self.sources.values().any(Source::is_caller)
     }
 
     pub fn is_in_path(&self, param: &str) -> bool {
@@ -487,6 +573,11 @@ mod tests {
         };
         let login = Ok(BTreeMap::from([("user_id".to_owned(), Source::Login)]));
         let nothing = Ok(BTreeMap::new());
+        let shouted = sources("[a]\nsql = 'select :USER_ID'\nroute = 'GET /a'");
+        assert_eq!(
+            shouted,
+            Ok(BTreeMap::from([("USER_ID".to_owned(), Source::Login)]))
+        );
         let sql = "sql = 'select :user_id'";
         assert_eq!(sources(&format!("[a]\n{sql}\nroute = 'GET /a'")), login);
         assert_eq!(sources(&format!("[a]\n{sql}")), nothing);

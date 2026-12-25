@@ -5,42 +5,59 @@
 //! all.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     Delete, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinOperator,
-    ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject, TableWithJoins,
-    UpdateTableFromKind, Value,
+    MergeClauseKind, ObjectName, OutputClause, Query, SelectItem, SetExpr, Statement, TableFactor,
+    TableObject, TableWithJoins, UpdateTableFromKind, Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Hint {
     /// The table definition is right.
     AsInTable,
+    /// It is right, too, unless an outer join finds no row in the table with this name. Then all
+    /// its columns are null.
+    Unmatched(String),
     MaybeNull,
     NeverNull,
 }
 
 /// One hint per result column. Says `MaybeNull` whenever it is not sure.
 pub fn hints(sql: &str, columns: usize) -> Vec<Hint> {
-    let words = words(sql);
+    hints_inside(sql, sql, columns)
+}
+
+/// The same for a query that is only a part of the statement and can use its common table
+/// expressions.
+pub fn hints_inside(statement: &str, sql: &str, columns: usize) -> Vec<Hint> {
+    let words = words(statement);
+    // `old.id` and `new.id` can be null for the same reason, that there is no such row.
     let outer_join = words.windows(3).any(|window| {
-        ["LEFT", "RIGHT", "FULL"].contains(&window[0].as_str())
-            && (window[1] == "JOIN" || (window[1] == "OUTER" && window[2] == "JOIN"))
+        (["LEFT", "RIGHT", "FULL"].contains(&window[0].as_str())
+            && (window[1] == "JOIN" || (window[1] == "OUTER" && window[2] == "JOIN")))
+            || (["OLD", "NEW"].contains(&window[0].as_str()) && window[1].is_empty())
     });
     let grouping_sets = words
         .iter()
         .any(|word| ["ROLLUP", "CUBE", "GROUPING"].contains(&word.as_str()));
 
-    let statement = parse(sql);
-    let result = statement.as_ref().and_then(|statement| {
+    let mut expressions = Expressions::default();
+    if let Some(statement) = parse(statement) {
+        let _ = statement.visit(&mut expressions);
+    }
+    let query = parse(sql);
+    let result = query.as_ref().and_then(|query| {
         let mut tables = Tables {
             outer_join,
+            expressions: expressions.0,
             ..Tables::default()
         };
-        let items = tables.read(statement)?;
+        let items = tables.read(query)?;
         Some((tables, items))
     });
     let Some((tables, items)) = result else {
@@ -96,6 +113,20 @@ fn words(sql: &str) -> Vec<String> {
     words
 }
 
+/// The names of all common table expressions, wherever they are.
+#[derive(Default)]
+struct Expressions(Vec<String>);
+
+impl Visitor for Expressions {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let tables = query.with.iter().flat_map(|with| &with.cte_tables);
+        self.0.extend(tables.map(|table| lower(&table.alias.name)));
+        ControlFlow::Continue(())
+    }
+}
+
 fn is_wildcard(item: &SelectItem) -> bool {
     matches!(
         item,
@@ -110,7 +141,15 @@ struct Tables {
     outer_join: bool,
     /// Names of common table expressions, which look like tables.
     expressions: Vec<String>,
-    trusted: BTreeMap<String, bool>,
+    trusted: BTreeMap<String, Trust>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Trust {
+    Full,
+    /// A table on the far side of an outer join.
+    IfMatched,
+    None,
 }
 
 impl Tables {
@@ -122,9 +161,9 @@ impl Tables {
                 let TableObject::TableName(name) = &insert.table else {
                     return None;
                 };
-                self.add(vec![(last(name), true)]);
+                self.add(vec![(last(name), Trust::Full)]);
                 if let Some(alias) = &insert.table_alias {
-                    self.add(vec![(lower(&alias.alias), true)]);
+                    self.add(vec![(lower(&alias.alias), Trust::Full)]);
                 }
                 insert.returning.as_deref()
             }
@@ -151,14 +190,24 @@ impl Tables {
                 self.add(tables);
                 returning.as_deref()
             }
+            Statement::Merge(merge) => {
+                let mut tables = self.factor(&merge.source);
+                let mut clauses = merge.clauses.iter();
+                if clauses.any(|clause| clause.clause_kind == MergeClauseKind::NotMatchedBySource) {
+                    unless_matched(&mut tables);
+                }
+                tables.extend(self.factor(&merge.table));
+                self.add(tables);
+                match &merge.output {
+                    Some(OutputClause::Returning { select_items, .. }) => Some(select_items),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
     fn read_query<'a>(&mut self, query: &'a Query) -> Option<&'a [SelectItem]> {
-        for expression in query.with.iter().flat_map(|with| &with.cte_tables) {
-            self.expressions.push(lower(&expression.alias.name));
-        }
         match query.body.as_ref() {
             SetExpr::Select(select) => {
                 let tables: Vec<_> = select
@@ -177,14 +226,16 @@ impl Tables {
         }
     }
 
-    fn add(&mut self, tables: Vec<(String, bool)>) {
+    fn add(&mut self, tables: Vec<(String, Trust)>) {
         for (name, trusted) in tables {
-            let entry = self.trusted.entry(name).or_insert(true);
-            *entry &= trusted;
+            let entry = self.trusted.entry(name).or_insert(trusted);
+            if *entry != trusted {
+                *entry = Trust::None;
+            }
         }
     }
 
-    fn from(&self, table: &TableWithJoins) -> Vec<(String, bool)> {
+    fn from(&self, table: &TableWithJoins) -> Vec<(String, Trust)> {
         let mut left = self.factor(&table.relation);
         for join in &table.joins {
             let mut right = self.factor(&join.relation);
@@ -197,17 +248,18 @@ impl Tables {
                 JoinOperator::Right(_) | JoinOperator::RightOuter(_) => (true, false),
                 _ => (true, true),
             };
-            left.iter_mut()
-                .for_each(|(_, trusted)| *trusted &= !null_left);
-            right
-                .iter_mut()
-                .for_each(|(_, trusted)| *trusted &= !null_right);
+            if null_left {
+                unless_matched(&mut left);
+            }
+            if null_right {
+                unless_matched(&mut right);
+            }
             left.extend(right);
         }
         left
     }
 
-    fn factor(&self, factor: &TableFactor) -> Vec<(String, bool)> {
+    fn factor(&self, factor: &TableFactor) -> Vec<(String, Trust)> {
         match factor {
             TableFactor::Table { name, alias, .. } => {
                 let is_expression = name.0.len() == 1 && self.expressions.contains(&last(name));
@@ -215,7 +267,7 @@ impl Tables {
                     .as_ref()
                     .map_or_else(|| last(name), |alias| lower(&alias.name));
                 // An outer join inside the expression cannot be told apart from here.
-                vec![(shown, !is_expression || !self.outer_join)]
+                vec![(shown, self.unless_outer_join(is_expression))]
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -223,14 +275,22 @@ impl Tables {
             } => self.from(table_with_joins),
             TableFactor::Derived {
                 alias: Some(alias), ..
-            } => vec![(lower(&alias.name), !self.outer_join)],
-            _ => vec![(String::new(), !self.outer_join)],
+            } => vec![(lower(&alias.name), self.unless_outer_join(true))],
+            _ => vec![(String::new(), self.unless_outer_join(true))],
+        }
+    }
+
+    fn unless_outer_join(&self, is_query: bool) -> Trust {
+        if is_query && self.outer_join {
+            Trust::None
+        } else {
+            Trust::Full
         }
     }
 
     /// `name` or `*`, which can come from any of the tables.
     fn unqualified(&self, grouping_sets: bool) -> Hint {
-        if !grouping_sets && self.trusted.values().all(|trusted| *trusted) {
+        if !grouping_sets && self.trusted.values().all(|trusted| *trusted == Trust::Full) {
             Hint::AsInTable
         } else {
             Hint::MaybeNull
@@ -241,9 +301,20 @@ impl Tables {
     /// rows.
     fn qualified(&self, parts: &[Ident]) -> Hint {
         let table = parts.iter().rev().nth(1).map(lower);
-        match table.and_then(|table| self.trusted.get(&table)) {
-            Some(true) => Hint::AsInTable,
+        let trusted = table.as_ref().and_then(|table| self.trusted.get(table));
+        match (trusted, table) {
+            (Some(Trust::Full), _) => Hint::AsInTable,
+            (Some(Trust::IfMatched), Some(table)) => Hint::Unmatched(table),
             _ => Hint::MaybeNull,
+        }
+    }
+}
+
+/// The other side of the join may have no row for these.
+fn unless_matched(tables: &mut [(String, Trust)]) {
+    for (_, trusted) in tables {
+        if *trusted == Trust::Full {
+            *trusted = Trust::IfMatched;
         }
     }
 }
@@ -262,6 +333,13 @@ fn never_null(expr: &Expr) -> bool {
         Expr::Value(value) => !matches!(value.value, Value::Null | Value::Placeholder(_)),
         Expr::Nested(inner) => never_null(inner),
         Expr::Cast { expr, .. } => never_null(expr),
+        // `array(select …)` is empty without rows.
+        Expr::Function(function)
+            if matches!(function.args, FunctionArguments::Subquery(_))
+                && last(&function.name) == "array" =>
+        {
+            true
+        }
         Expr::Exists { .. }
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)
@@ -306,41 +384,45 @@ mod tests {
     fn trusts_the_table_without_an_outer_join() {
         check(
             "select id, u.name, * from users u join teams t on true",
-            &[AsInTable; 5],
+            &vec![AsInTable; 5],
         );
         check(
             "insert into users (id) values ($1) returning id, name",
-            &[AsInTable; 2],
+            &vec![AsInTable; 2],
         );
-        check("select left(name, 3), id from users", &[AsInTable; 2]);
+        check("select left(name, 3), id from users", &vec![AsInTable; 2]);
+    }
+
+    fn unmatched(table: &str) -> Hint {
+        Hint::Unmatched(table.into())
     }
 
     #[test]
     fn the_far_side_of_an_outer_join_can_be_null() {
         check(
             "select u.id, t.name, name from users u left join teams t on t.id = u.team_id",
-            &[AsInTable, MaybeNull, MaybeNull],
+            &[AsInTable, unmatched("t"), MaybeNull],
         );
         check(
             "select u.id, t.name from users u right outer join teams t on t.id = u.team_id",
-            &[MaybeNull, AsInTable],
+            &[unmatched("u"), AsInTable],
         );
         check(
             "select a.x, b.x, c.x from a join b on true full join c on true",
-            &[MaybeNull; 3],
+            &[unmatched("a"), unmatched("b"), unmatched("c")],
         );
         // The same table on both sides.
         check(
             "select u.name, boss.name from users u left join users boss on boss.id = u.boss_id",
-            &[AsInTable, MaybeNull],
+            &[AsInTable, unmatched("boss")],
         );
         check(
             "select a.x, b.x, c.x from a left join (b join c on true) on true",
-            &[AsInTable, MaybeNull, MaybeNull],
+            &[AsInTable, unmatched("b"), unmatched("c")],
         );
         check(
             "select u.*, t.name from users u left join teams t on true",
-            &[MaybeNull; 3],
+            &[MaybeNull, MaybeNull, unmatched("t")],
         );
     }
 
@@ -364,6 +446,36 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_statement_depends_on_the_rest() {
+        let part = "select x.team_id, t.id from x join teams t on true";
+        let hints = |with: &str| {
+            let statement = format!("with x as ({with}) select array({part}) as list from users");
+            hints_inside(&statement, part, 2)
+        };
+        let inner = "select t.id as team_id from users u join teams t on true";
+        assert_eq!(hints(inner), [AsInTable, AsInTable]);
+        let outer = "select t.id as team_id from users u left join teams t on true";
+        assert_eq!(hints(outer), [MaybeNull, AsInTable]);
+        // Null for a row that is new.
+        let old = "insert into users (id) values (1) returning old.team_id";
+        assert_eq!(hints(old), [MaybeNull, AsInTable]);
+    }
+
+    #[test]
+    fn knows_both_sides_of_a_merge() {
+        let merge = "merge into items i using stock s on s.id = i.id \
+                     when matched then update set n = s.n";
+        check(
+            &format!("{merge} returning i.id, s.id, merge_action()"),
+            &vec![AsInTable; 3],
+        );
+        check(
+            &format!("{merge} when not matched by source then delete returning i.id, s.id"),
+            &[AsInTable, unmatched("s")],
+        );
+    }
+
+    #[test]
     fn knows_expressions_that_are_never_null() {
         check(
             "select count(*), coalesce(max(bio), ''), max(bio), exists(select 1), 1::int8 from users",
@@ -382,6 +494,6 @@ mod tests {
             "update users set name = $1 returning old.name, name",
             &[MaybeNull, AsInTable],
         );
-        check("this is not sql left join", &[MaybeNull; 2]);
+        check("this is not sql left join", &vec![MaybeNull; 2]);
     }
 }

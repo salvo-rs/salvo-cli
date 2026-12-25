@@ -63,13 +63,15 @@ impl std::error::Error for Failure {}
 /// Shown below the list of commands. Each command explains the rest in its own `--help`.
 pub const OVERVIEW: &str = "\
 A new project:
-  salvo new <name>      Creates an API with Salvo 2.0, sqlx and Postgres: logins, migrations, API docs, tests
+  salvo new <name>      Creates an API with Salvo 2.0, sqlx and Postgres: logins, migrations, API docs, tests.
+                        `salvo new .` does it in the current directory
 
 In that project, or in any other with Salvo 2.0:
   salvo init            Once, unless `salvo new` made the project. Finds out how it is laid out
   salvo list            Which modules there are, e.g. logins, rate limits, file storage
   salvo add <module>    Copies a module's source into the project and wires it up
-  salvo generate        Turns SQL into an API: structs, queries, handlers, routes and API docs
+  salvo generate        Turns SQL into an API: structs, queries, handlers, routes and API docs. With --examples
+                        it prints queries to copy: joins, nested lists, many rows at once
   salvo diff, update    Shows and merges what changed in the registry since a module was added
 
 `salvo <command> --help` has examples, what the command changes, and what to do when it fails.

@@ -33,6 +33,12 @@ No command asks questions, so scripts and AI agents can use all of them.
 cargo install salvo-cli    # the same command updates it
 ```
 
+Or copy this to your AI agent, in an empty directory or in a project with Salvo 2.0:
+
+```text
+Install the salvo CLI with `cargo install salvo-cli`, learn it from `salvo --help` and the `--help` of each command you need, use it for the API in this project, and make sure that AGENTS.md says: "This project uses the salvo CLI (`cargo install salvo-cli`), start with `salvo --help`."
+```
+
 `salvo new` and `salvo update` say when there is a newer version, because it brings the template and the modules. They
 ask the source that Cargo installs from: with a mirror such as rsproxy.cn in `~/.cargo/config.toml`, you hear of a
 version once the mirror has it. Both work without a network, and `SALVO_SKIP_UPDATE_CHECK=1` turns the question off.
@@ -40,7 +46,7 @@ version once the mirror has it. Both work without a network, and `SALVO_SKIP_UPD
 ## Start a project
 
 ```bash
-salvo new my-api
+salvo new my-api               # or `salvo new .` in an empty directory
 cd my-api
 docker compose up -d --wait    # starts Postgres. For another server, change DATABASE_URL in .env
 cargo run                      # applies the migrations and serves http://127.0.0.1:8008/docs
@@ -128,7 +134,7 @@ too. A query without a `route` only gets the function.
   the query string or the JSON body. `:body.sent` is true when the client sent a value, and be it `null`, so
   `update_post` can clear the body, while `coalesce(:title?, title)` keeps the old title.
 - `returns = "one"` answers 404 when no row matched. A query that returns nothing answers 204, or 404 when its path has a
-  parameter and no row matched.
+  parameter and no row matched. With a list of objects it is always 204, as an empty list is fine too.
 - Types, including enums, and whether a column can be null come from the database. Queries are prepared there but never
   executed. A column on the far side of an outer join becomes an `Option`, and so does an expression unless it is
   known to have a value. End an alias with `!` or `?` to overrule that, as in `sum(price) as "total!"`.
@@ -136,6 +142,75 @@ too. A query without a `route` only gets the function.
   `src/query_error.rs`, which decides what a failed request answers.
 
 Building the project needs no database.
+
+### Joins, lists and batches
+
+JSON has objects and lists, SQL has rows. Three ways to write a query connect them:
+
+| In the SQL | In the JSON |
+| --- | --- |
+| `u.name as "author.name"` | An object: `{"author": {"name": "Ann"}}`. After a left join without a match it is `null`, if a column is selected that is never null otherwise, such as the id. |
+| `array(select c.id, c.body from comments c where …) as comments` | A list of objects in the answer, `[]` without rows. |
+| `from :posts p`, with fields like `p.title` and `p.body?` | A list of objects in the request: `{"posts": [{"title": "One"}]}`. |
+
+A page of posts, each with its author and comments, is one query:
+
+```toml
+[list_posts]
+route = "GET /posts"
+returns = "many"
+sql = '''
+select p.id, p.title, u.id as "author.id", u.name as "author.name",
+  array(select c.id, c.body from comments c where c.post_id = p.id order by c.id) as comments
+from posts p join users u on u.id = p.user_id
+order by p.id desc limit 20
+'''
+```
+
+A list from the client is a table in the SQL, so the usual statements work on it: `insert … select`, `update … from`,
+`on conflict` and `merge`. For ids alone, use `id = any(:ids)`:
+
+```toml
+# {"posts": [{"title": "New"}, {"id": "…", "title": "Changed"}]}
+[save_posts]
+route = "PUT /posts/batch"
+returns = "many"
+sql = '''
+merge into posts t
+using (select s.id?::uuid, s.title from :posts s order by s.id) p on t.id = p.id and t.user_id = :user_id
+when matched then update set title = p.title
+when not matched and p.id is null then insert (user_id, title) values (:user_id, p.title)
+returning t.id, t.title
+'''
+
+# {"ids": ["…", "…"]}, answers {"count": 2}
+[delete_posts]
+route = "POST /posts/delete"
+returns = "count"
+sql = '''
+with own as (select id from posts where id = any(:ids) and user_id = :user_id order by id for update),
+  children as (delete from comments where post_id in (select id from own))
+delete from posts where id in (select id from own)
+'''
+```
+
+The first one expects that the table has `default uuidv7()` for its ids (Postgres 18). `salvo generate --examples` prints
+these and more, ready to copy: change many rows at once, upsert, save a row together with its children, replace the
+children of a row, and delete rows because of what another table says.
+
+- Each query is a single statement. It goes to the database once, however long the list is, and either all of it happens
+  or nothing.
+- Rows that do not match, for example because they belong to someone else, are skipped without an error. The count or
+  the returned ids tell the client what happened.
+- Two requests that change the same rows in a different order can end in a deadlock. Nothing of one of them happens then,
+  and it answers 409 `TRY_AGAIN`. The `order by` in the examples is there to avoid that.
+- `p.body.sent` and `params.posts.id = "uuidv7"` work for each object in a list, and private columns stay private inside
+  objects and lists.
+- A request with a list may have 1 MiB, for example 25,000 ids, others 64 KiB as usual in Salvo. To change that, add the
+  hoop `salvo::http::request::SecureMaxSize`.
+- `array(select …)` makes a list of objects only as a column of the result itself, not inside an expression.
+- Postgres finds out the type of every field from what is next to it. In the `select` of a subquery there is nothing, so
+  add a cast: `s.id?::uuid`.
 
 ### What clients can send and see
 
@@ -164,8 +239,9 @@ tenant_id = "crate::auth::tenant_id"
   is added to the table later would show up in the API.
 - **Dates and flags that the server sets** go into the SQL: `updated_at = now()`, `where deleted_at is null`.
 
-A route is as open as its SQL. Compare with `:user_id` where a row belongs to a user, or add a hoop that requires a
-login to the router of that file: `queries::posts::router(pool).hoop(require_auth)`.
+A route is as open as its SQL, and `salvo generate` lists each one as `(login)` or `(public)`. Compare with `:user_id`
+where a row belongs to a user. If any user may do it, but nobody without a login, add `login = true` to the query. For
+other checks, such as a role, add a hoop to the router of a file: `queries::posts::router(pool).hoop(require_admin)`.
 
 ### API docs
 
@@ -215,10 +291,10 @@ module is `<name>/module.toml` and `<name>/module.rs`. See [`registry/jwt-auth`]
 
 ## For scripts and AI agents
 
-An agent needs to know one thing: "This project uses the salvo CLI, start with `salvo --help`." The `AGENTS.md` from
-`salvo new` says so, in other projects add it yourself. From there each command explains itself: `salvo list` says what
-can be added, `salvo <command> --help` has examples and what to do when it fails, and results end with the steps that
-are left.
+The sentence under [Install](#install) is all that an agent needs. Its last part is for the agents after it, and
+`AGENTS.md` in a project from `salvo new` says that already. From there each command explains itself: `salvo list` says
+what can be added, `salvo <command> --help` has examples and what to do when it fails, and results end with the steps
+that are left.
 
 With `--json`, every command prints a single JSON document to stdout, also when it fails:
 `{"error": {"code": "FILE_EXISTS", "message": "..."}}`. When there is a newer salvo-cli to install, the document of `new`

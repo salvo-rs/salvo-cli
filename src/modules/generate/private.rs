@@ -51,15 +51,18 @@ impl Catalog for Rules {
         let table = tables.find(|table| {
             table.name == name && schema.map_or(table.is_visible, |schema| table.schema == schema)
         })?;
-        let columns = table.columns.iter().map(|column| Column {
+        let columns = table.columns.iter().map(|(column, not_null)| Column {
             name: Some(column.clone()),
             content: Content {
                 private: self
                     .covers(&table.schema, &table.name, column)
-                    .then(|| column.clone()),
+                    .then(|| column.clone())
+                    .into_iter()
+                    .collect(),
                 row: None,
             },
             from_wildcard: false,
+            not_null: *not_null,
         });
         Some(columns.collect())
     }
@@ -79,7 +82,7 @@ struct Finding {
 
 impl Finding {
     fn is_private(&self) -> bool {
-        self.is_unclear || self.content.private.is_some()
+        self.is_unclear || !self.content.private.is_empty()
     }
 }
 
@@ -94,7 +97,7 @@ impl Rules {
             let private = Private::parse(text)?;
             let exists = rules.tables.iter().any(|table| {
                 let mut columns = table.columns.iter();
-                columns.any(|column| private.covers(&table.schema, &table.name, column))
+                columns.any(|(column, _)| private.covers(&table.schema, &table.name, column))
             });
             if !exists {
                 bail!("the database has no column {text:?}");
@@ -128,7 +131,7 @@ impl Rules {
                 let is_private = self.covers(schema, table, name);
                 return Finding {
                     content: Content {
-                        private: is_private.then(|| name.clone()),
+                        private: is_private.then(|| name.clone()).into_iter().collect(),
                         row: None,
                     },
                     is_unclear: false,
@@ -148,8 +151,21 @@ impl Rules {
         (findings.collect(), has_wildcard)
     }
 
+    /// Whether each column of the result may have something private inside.
+    pub fn private_columns(&self, text: &str, description: &Description) -> Vec<bool> {
+        let columns = description.columns.iter();
+        let origins: Vec<_> = columns.map(|column| column.origin.as_ref()).collect();
+        let (findings, _) = self.findings(text, &origins);
+        findings.iter().map(Finding::is_private).collect()
+    }
+
     /// Whether each column of the result has to stay on the server. Fails if a client would get it.
-    pub fn check(&self, query: &Query, description: &Description) -> Result<Vec<bool>, String> {
+    pub fn check(
+        &self,
+        query: &Query,
+        text: &str,
+        description: &Description,
+    ) -> Result<Vec<bool>, String> {
         let columns = &description.columns;
         // Without the suffix that overrules whether the column can be null.
         let names: Vec<&str> = columns
@@ -160,7 +176,7 @@ impl Rules {
             .iter()
             .map(|column| column.origin.as_ref())
             .collect();
-        let (findings, has_wildcard) = self.findings(&query.sql.text, &origins);
+        let (findings, has_wildcard) = self.findings(text, &origins);
 
         for allowed in &query.allow_private {
             let mut results = names.iter().zip(&findings);
@@ -210,17 +226,20 @@ fn problem(name: &str, finding: &Finding, is_allowed: bool) -> Option<String> {
     if is_allowed || !finding.is_private() {
         return None;
     }
-    let Some(private) = &finding.content.private else {
+    let private = &finding.content.private;
+    if private.is_empty() {
         return Some(format!(
             "`salvo generate` cannot follow this SQL, so `{name}` might have a private column inside. \
              Write it in a simpler way, or add `allow_private = [{name:?}]` if everyone who can call this route may \
              see it"
         ));
-    };
-    let what = if private == name {
-        format!("`{name}`, which is")
-    } else {
-        format!("`{private}` as `{name}`, but `{private}` is")
+    }
+    let names: Vec<_> = private.iter().map(|name| format!("`{name}`")).collect();
+    let names = names.join(" and ");
+    let what = match private.len() {
+        1 if private.contains(name) => format!("{names}, which is"),
+        1 => format!("{names} as `{name}`, but {names} is"),
+        _ => format!("{names} as `{name}`, but {names} are"),
     };
     Some(format!(
         "the route returns {what} private in salvo.toml. Leave it out, or add `allow_private = [{name:?}]` if everyone \
@@ -270,7 +289,10 @@ mod tests {
             schema: schema.into(),
             name: name.into(),
             is_visible: schema == "public",
-            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            columns: columns
+                .iter()
+                .map(|column| ((*column).to_owned(), true))
+                .collect(),
         })
         .into()
     }
@@ -292,7 +314,8 @@ mod tests {
     #[track_caller]
     fn private(column: &str, statements: &[&str]) {
         for sql in statements {
-            assert_eq!(last(sql).private.as_deref(), Some(column), "{sql}");
+            let names: Vec<_> = last(sql).private.into_iter().collect();
+            assert_eq!(names, [column], "{sql}");
         }
     }
 
@@ -301,6 +324,76 @@ mod tests {
         for sql in statements {
             assert_eq!(last(sql), Content::default(), "{sql}");
         }
+    }
+
+    #[test]
+    fn knows_which_columns_of_a_list_are_never_null() {
+        let is_not_null = |list: &str| {
+            let rows = trace::ROWS;
+            let sql = format!(
+                "with x as (select id, max(name) as name from users group by id) \
+                 select (select c1 from ({list}) \"{rows}\" (c1) limit 1) \
+                 from users u left join posts p on p.user_id = u.id"
+            );
+            let columns = trace::results(&parse(&sql).unwrap(), &rules()).unwrap();
+            columns[0].not_null
+        };
+        for list in [
+            "select t.id from tasks t",
+            "select (id) from tasks",
+            "select t.id from (select id from tasks) t",
+            "select x.id from x",
+        ] {
+            assert!(is_not_null(list), "{list}");
+        }
+        for list in [
+            // Finds nothing, perhaps.
+            "select (select id from tasks where id = 1)",
+            "select (select c1 from (select id from tasks) x (c1) limit 1)",
+            // The left join in the query around the list decides about these.
+            "select p.id from tasks t",
+            "select (p.id) from tasks t",
+            "select title from tasks t",
+            "select t.id from (select p.id) t",
+            "select x.name from x",
+            "select max(t.id) from tasks t",
+            "select t.id from tasks t union select null",
+        ] {
+            assert!(!is_not_null(list), "{list}");
+        }
+    }
+
+    #[test]
+    fn names_everything_that_an_exception_would_let_out() {
+        let finding = Finding {
+            content: Content {
+                private: ["email".to_owned(), "secret".to_owned()].into(),
+                row: None,
+            },
+            is_unclear: false,
+        };
+        let problem = super::problem("people", &finding, false).unwrap();
+        assert!(
+            problem.contains("`email` and `secret` as `people`"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn finds_private_columns_in_lists() {
+        private(
+            "password_hash",
+            &[
+                "select (select coalesce(json_agg(json_build_object('id', x.c1, 'o', case when x.c1 is not null then \
+                 json_build_object('p', x.c2) end)), '[]') from (select id, password_hash from users) x (c1, c2))",
+                "select (select json_agg(json_build_object('l', x.c1)) from (select (select json_agg(json_build_object(\
+                 'p', x.c1)) from (select u.password_hash from users u) x (c1)) from posts) x (c1))",
+            ],
+        );
+        public(&[
+            "select (select json_agg(json_build_object('id', x.c1)) from (select id, password_hash from users) x (c1, c2))",
+            "select p.title from unnest($1::uuid[], $2::text[]) as p (id, title)",
+        ]);
     }
 
     #[test]
@@ -463,7 +556,7 @@ mod tests {
         ]);
         // Both, so that allowing one does not hide the other.
         let both = last("select jsonb_build_array(password_hash, to_jsonb(t)) from users, tasks t");
-        assert_eq!(both.private.as_deref(), Some("password_hash"));
+        assert!(both.private.contains("password_hash"));
         assert_eq!(both.row.as_deref(), Some("t"));
         // A private column in a whole row.
         private("password_hash", &["select to_jsonb(u) from users u"]);

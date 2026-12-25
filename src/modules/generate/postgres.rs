@@ -11,6 +11,26 @@ use sqlx::{AssertSqlSafe, Column, Connection, Either, Executor, SqlSafeStr, Stat
 use super::super::Failure;
 use super::sql::Sql;
 
+/// Why there is no answer.
+pub enum Problem {
+    /// The SQL is wrong.
+    Query(String),
+    /// The database is gone.
+    Database(anyhow::Error),
+}
+
+impl From<String> for Problem {
+    fn from(problem: String) -> Self {
+        Self::Query(problem)
+    }
+}
+
+impl From<sqlx::Error> for Problem {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
 pub struct Database {
     connection: PgConnection,
 }
@@ -34,7 +54,8 @@ pub struct Table {
     pub name: String,
     /// Whether the name alone means this table, and not one in another schema.
     pub is_visible: bool,
-    pub columns: Vec<String>,
+    /// Their names, and whether they are `not null`.
+    pub columns: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +81,10 @@ impl Database {
         }
     }
 
-    /// The outer error means that the database is gone, the inner one that the query is wrong.
-    pub async fn describe(&mut self, sql: &Sql) -> Result<Result<Description, String>> {
-        let text = AssertSqlSafe(sql.text.as_str()).into_sql_str();
+    /// Prepares the text, which has been rendered from the SQL of a query.
+    pub async fn describe(&mut self, sql: &Sql, text: &str) -> Result<Description, Problem> {
+        let rendered = text;
+        let text = AssertSqlSafe(text).into_sql_str();
         let statement: PgStatement = match (&mut self.connection).prepare(text).await {
             Ok(statement) => statement,
             Err(error) => {
@@ -72,12 +94,12 @@ impl Database {
                 else {
                     return Err(error.into());
                 };
-                return Ok(Err(explain(error, sql)));
+                return Err(Problem::Query(explain(error, sql, rendered)));
             }
         };
 
         let origins = self.origins(&statement).await?;
-        Ok(Ok(Description {
+        Ok(Description {
             params: match statement.parameters() {
                 Some(Either::Left(params)) => params.to_vec(),
                 _ => Vec::new(),
@@ -98,14 +120,14 @@ impl Database {
                     }
                 })
                 .collect(),
-        }))
+        })
     }
 
     /// Every column of the tables that the result comes from, and whether it is `not null`.
     async fn origins(
         &mut self,
         statement: &PgStatement,
-    ) -> Result<BTreeMap<(u32, i16), (TableColumn, bool)>> {
+    ) -> Result<BTreeMap<(u32, i16), (TableColumn, bool)>, sqlx::Error> {
         let tables: Vec<Oid> = statement
             .columns()
             .iter()
@@ -139,9 +161,10 @@ impl Database {
 
     /// All tables and views, apart from those of Postgres itself.
     pub async fn tables(&mut self) -> Result<Vec<Table>> {
-        let rows: Vec<(String, String, bool, Vec<String>)> = sqlx::query_as(
+        type Row = (String, String, bool, Vec<String>, Vec<bool>);
+        let rows: Vec<Row> = sqlx::query_as(
             "select nspname::text, relname::text, pg_catalog.pg_table_is_visible(c.oid), \
-             array_agg(attname::text order by attnum) \
+             array_agg(attname::text order by attnum), array_agg(attnotnull order by attnum) \
              from pg_catalog.pg_attribute \
              join pg_catalog.pg_class c on c.oid = attrelid \
              join pg_catalog.pg_namespace n on n.oid = relnamespace \
@@ -153,20 +176,35 @@ impl Database {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(schema, name, is_visible, columns)| Table {
+            .map(|(schema, name, is_visible, columns, not_null)| Table {
                 schema,
                 name,
                 is_visible,
-                columns,
+                columns: columns.into_iter().zip(not_null).collect(),
             })
             .collect())
     }
 }
 
-fn explain(error: &PgDatabaseError, sql: &Sql) -> String {
+/// The type that Postgres expected, when it found text.
+fn instead_of_text(message: &str) -> Option<&str> {
+    let ty = if let Some(operands) = message.strip_prefix("operator does not exist: ") {
+        let mut operands = operands.splitn(3, ' ');
+        match (operands.next()?, operands.nth(1)?) {
+            ("text", ty) | (ty, "text") => ty,
+            _ => return None,
+        }
+    } else {
+        let types = message.split_once(" is of type ")?.1;
+        types.strip_suffix(" but expression is of type text")?
+    };
+    (ty != "text").then_some(ty)
+}
+
+fn explain(error: &PgDatabaseError, sql: &Sql, rendered: &str) -> String {
     let mut text = error.message().to_owned();
     if let Some(PgErrorPosition::Original(position)) = error.position() {
-        text.push_str(&format!(", in `{}`", sql.line_at(position)));
+        text.push_str(&format!(", in `{}`", sql.line_at(rendered, position)));
     }
     if let Some(hint) = error.hint() {
         text.push_str(&format!(". {hint}"));
@@ -178,12 +216,24 @@ fn explain(error: &PgDatabaseError, sql: &Sql) -> String {
             .rsplit('$')
             .next()
             .and_then(|number| number.parse::<usize>().ok())
-            .and_then(|number| sql.param(number))
+            .and_then(|number| sql.written(number))
     {
+        text.push_str(&format!(". Add a cast to `{param}`, e.g. `{param}::text`"));
+    }
+    if !sql.params.is_empty()
+        && let Some(ty) = instead_of_text(error.message())
+    {
+        text.truncate(text.trim_end_matches('.').len());
         text.push_str(&format!(
-            ". Add a cast to `:{0}`, e.g. `:{0}::text`",
-            param.name
+            ". Postgres takes a parameter for text if nothing next to it tells the type, for example in the `select` \
+             of a subquery. There, write the type: `:name::{ty}`, or `p.name::{ty}` for a field of a list"
         ));
+    }
+    if error.message() == "subquery must return only one column" {
+        text.push_str(
+            ". For a list of rows, write out its columns instead of `*`. `array(select …) as name` has to be a \
+             column of the result itself, and not inside another expression or a common table expression",
+        );
     }
     text
 }

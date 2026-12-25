@@ -115,6 +115,67 @@ fn a_new_project_has_what_its_modules_need() {
 }
 
 #[test]
+fn the_current_directory_can_become_the_project() {
+    let root = tempfile::tempdir().unwrap();
+    let here = |directory: &str, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_salvo"))
+            .args([&["new", ".", "--json"], args].concat())
+            .env("SALVO_SKIP_UPDATE_CHECK", "1")
+            .current_dir(root.path().join(directory))
+            .output()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), json)
+    };
+    let named = succeed(&root, &["new", "my-api"]);
+
+    // What is there already stays, a repository as well.
+    write(root.path(), "board/notes.txt", "mine");
+    git2::Repository::init(root.path().join("board")).unwrap();
+    let (exit, report) = here("board", &[]);
+    assert_eq!(
+        (exit, &report["name"]),
+        (0, &Value::from("board")),
+        "{report:#}"
+    );
+    assert_eq!(report["files"], named["files"]);
+    assert!(!report["next"].to_string().contains("cd "));
+    assert!(read(&root, "board/Cargo.toml").contains("name = \"board\""));
+    assert_eq!(read(&root, "board/notes.txt"), "mine");
+    let entries = std::fs::read_dir(root.path().join("board")).unwrap();
+    let named = std::fs::read_dir(root.path().join("my-api")).unwrap();
+    assert_eq!(entries.count(), named.count() + 1);
+
+    // A second time, everything is in the way.
+    let before = snapshot(&root.path().join("board"));
+    let (exit, report) = here("board", &[]);
+    assert_eq!(exit, 4);
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Cargo.toml") && message.contains("src"),
+        "{message}"
+    );
+    assert_eq!(snapshot(&root.path().join("board")), before);
+
+    write(root.path(), "My files/notes.txt", "mine");
+    let (exit, report) = here("My files", &[]);
+    assert_eq!(
+        (exit, &report["error"]["code"]),
+        (1, &"INVALID_NAME".into())
+    );
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`--name`")
+    );
+    let (exit, _) = here("My files", &["--name", "files"]);
+    assert_eq!(exit, 0);
+    assert!(read(&root, "My files/Cargo.toml").contains("name = \"files\""));
+    assert!(root.path().join("My files/.git").exists());
+}
+
+#[test]
 fn a_project_in_a_repository_belongs_to_it() {
     let root = tempfile::tempdir().unwrap();
     git2::Repository::init(root.path()).unwrap();
@@ -179,7 +240,8 @@ fn a_new_project_works() {
         root.path(),
         "my-api/queries/notes.toml",
         "[list_notes]\nroute = 'GET /notes'\nreturns = 'many'\n\
-         sql = 'select id, title from notes where user_id = :user_id'\n",
+         sql = 'select id, title from notes where user_id = :user_id'\n\n\
+         [clear_notes]\nroute = 'DELETE /notes'\nlogin = true\nsql = 'delete from notes'\n",
     );
     let report = salvo_in(&root, &["generate", "--database-url", &url]);
     assert_eq!(report["dependencies"], serde_json::json!([]));
@@ -188,6 +250,8 @@ fn a_new_project_works() {
         + "\n#[sqlx::test]\nasync fn notes_need_a_login(pool: PgPool) {\n    \
            let service = crate::service(pool);\n    \
            let res = TestClient::get(\"http://localhost/api/notes\").send(&service).await;\n    \
+           assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));\n    \
+           let res = TestClient::delete(\"http://localhost/api/notes\").send(&service).await;\n    \
            assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));\n}\n";
     write(root.path(), "my-api/src/tests.rs", &tests);
     cargo(&root, &["test", "tests::"], &url);
