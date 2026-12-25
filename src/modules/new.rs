@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::fmt::{self, Display};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -11,8 +12,10 @@ use super::registry::Module;
 use super::{Failure, Outcome, env_file};
 
 const HELP: &str = "\
-Example:
+Examples:
   salvo new my-api
+  salvo new .                  In the current directory, with its name
+  salvo new . --name my-api    With a name of its own
 
 Creates the directory my-api with an API that runs: sign-up and login, migrations, API docs, tests, a compose
 file for Postgres, and .env with a login secret of its own. It is set up for `salvo generate` and `salvo add`,
@@ -21,14 +24,19 @@ so skip `salvo init`. AGENTS.md in the project says how to work on it.
 Works without a network and a Rust toolchain. Building the project needs both.
 
 When it fails, nothing was created:
-  FILE_EXISTS    There is something with that name already
+  FILE_EXISTS    There is something with that name already. For `.`, the message says what is in the way. In a
+                 project that uses Salvo already, run `salvo init` instead
   INVALID_NAME   The message says why Cargo or Rust would not take the name";
 
 #[derive(clap::Args, Debug)]
 #[command(after_long_help = HELP)]
 pub struct Args {
-    /// Name of the project and of its directory
-    name: String,
+    /// Name of the project and of its new directory, or `.` for the current directory
+    #[arg(value_name = "NAME")]
+    directory: String,
+    /// Name of the project, if it is not that of the directory
+    #[arg(long)]
+    name: Option<String>,
     /// Print the result as JSON
     #[arg(long)]
     pub json: bool,
@@ -55,34 +63,42 @@ const MODULES: [(&str, &str); 2] = [
 ];
 
 pub fn run(args: &Args) -> Result<Report> {
-    let name = args.name.as_str();
-    if let Some(problem) = problem(name) {
-        return Err(Failure::error(
-            "INVALID_NAME",
-            format!("`{name}` cannot be the name of a project: {problem}"),
-        ));
-    }
-    let destination = std::env::current_dir()?.join(name);
-    let exists = || {
-        Failure::error(
-            "FILE_EXISTS",
-            format!("{} already exists", destination.display()),
-        )
+    let current = std::env::current_dir()?;
+    let is_here = args.directory == ".";
+    let (directory, destination) = if is_here {
+        let name = current.file_name().unwrap_or_default();
+        (name.to_string_lossy().into_owned(), current)
+    } else {
+        (args.directory.clone(), current.join(&args.directory))
     };
-    if destination.symlink_metadata().is_ok() {
-        return Err(exists());
+    let name = args.name.as_ref().unwrap_or(&directory);
+    let hint = if is_here && args.name.is_none() {
+        ". Choose another one with `--name`"
+    } else {
+        ""
+    };
+    let names = [name, &directory];
+    for name in &names[..if is_here { 1 } else { 2 }] {
+        if let Some(problem) = problem(name) {
+            return Err(Failure::error(
+                "INVALID_NAME",
+                format!("`{name}` cannot be the name of a project: {problem}{hint}"),
+            ));
+        }
     }
+
     let files = files(name)?;
-    publish(&destination, |directory| {
+    let render = |directory: &Path| {
         for (path, text) in &files {
             write(&directory.join(path), text)?;
         }
         Ok(())
-    })
-    .map_err(|error| match error.downcast_ref::<std::io::Error>() {
-        Some(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => exists(),
-        _ => error,
-    })?;
+    };
+    if is_here {
+        publish_into(&destination, render)?;
+    } else {
+        publish(&destination, render)?;
+    }
     // The project is fine without.
     let _ = init_repository(&destination);
 
@@ -90,13 +106,16 @@ pub fn run(args: &Args) -> Result<Report> {
         name: name.to_owned(),
         path: destination.display().to_string(),
         files: files.into_iter().map(|(path, _)| path).collect(),
-        next: vec![
-            format!("Run `cd {name}`."),
-            "Start Postgres with `docker compose up -d --wait`, or set DATABASE_URL in .env to a database of yours."
-                .into(),
-            "Run `cargo run`, and open http://127.0.0.1:8008/docs.".into(),
-            "To add endpoints, write SQL in queries/ and run `salvo generate`. AGENTS.md has the steps.".into(),
-        ],
+        next: [
+            (!is_here).then(|| format!("Run `cd {directory}`.")),
+            Some("Start Postgres with `docker compose up -d --wait`, or set DATABASE_URL in .env to a database of yours."
+                .into()),
+            Some("Run `cargo run`, and open http://127.0.0.1:8008/docs.".into()),
+            Some("To add endpoints, write SQL in queries/ and run `salvo generate`. AGENTS.md has the steps.".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     })
 }
 
@@ -197,6 +216,9 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 /// Like `cargo new`: a project inside a repository belongs to that one.
 fn init_repository(directory: &Path) -> Result<()> {
+    if directory.join(".git").exists() {
+        return Ok(());
+    }
     let parent = directory.parent().unwrap_or(directory);
     let belongs_to_another = git2::Repository::discover(parent)
         .is_ok_and(|repository| !repository.is_path_ignored(directory).unwrap_or(false));
@@ -217,17 +239,69 @@ fn publish(destination: &Path, render: impl FnOnce(&Path) -> Result<()>) -> Resu
         .prefix(".salvo-")
         .tempdir_in(parent)?;
     render(staging.path())?;
-    publish_directory(staging.path(), destination)
-        .with_context(|| format!("failed to publish project at {}", destination.display()))?;
+    rename_new(staging.path(), destination).map_err(|error| {
+        if error.kind() == ErrorKind::AlreadyExists {
+            let shown = destination.display();
+            return Failure::error("FILE_EXISTS", format!("{shown} already exists"));
+        }
+        anyhow::Error::new(error).context(format!("cannot create {}", destination.display()))
+    })?;
     // The directory moved. Do not let cleanup act on a reused staging name.
     let _ = staging.keep();
     Ok(())
 }
 
+/// The same for a directory that is there already. All of the project appears in it, or nothing.
+fn publish_into(directory: &Path, render: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let staging = tempfile::Builder::new()
+        .prefix(".salvo-")
+        .tempdir_in(directory)?;
+    render(staging.path())?;
+    let mut names: Vec<_> = fs::read_dir(staging.path())?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    names.sort();
+    let in_the_way = |names: &[OsString]| {
+        let names: Vec<_> = names.iter().map(|name| name.to_string_lossy()).collect();
+        Failure::error(
+            "FILE_EXISTS",
+            format!(
+                "{} already has {}. Move that away, or create the project in a new directory with `salvo new <name>`",
+                directory.display(),
+                names.join(", ")
+            ),
+        )
+    };
+    let is_there = |name: &OsString| directory.join(name).symlink_metadata().is_ok();
+    let there: Vec<_> = names
+        .iter()
+        .filter(|name| is_there(name))
+        .cloned()
+        .collect();
+    if !there.is_empty() {
+        return Err(in_the_way(&there));
+    }
+    for (index, name) in names.iter().enumerate() {
+        let Err(error) = rename_new(&staging.path().join(name), &directory.join(name)) else {
+            continue;
+        };
+        for name in &names[..index] {
+            let _ = rename_new(&directory.join(name), &staging.path().join(name));
+        }
+        if error.kind() == ErrorKind::AlreadyExists {
+            return Err(in_the_way(std::slice::from_ref(name)));
+        }
+        return Err(anyhow::Error::new(error)
+            .context(format!("cannot create {}", directory.join(name).display())));
+    }
+    Ok(())
+}
+
+/// Moves a file or directory, and fails if there is something in its place.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> {
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, staging, CWD, destination, RenameFlags::NOREPLACE)?;
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
     Ok(())
 }
 
@@ -237,26 +311,33 @@ fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> 
     target_os = "android",
     target_vendor = "apple"
 )))]
-fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> {
-    // A plain POSIX rename can replace an empty directory created by somebody
-    // else. Reserve our own empty destination before replacing it in one move.
-    fs::create_dir(destination)?;
-    if let Err(error) = fs::rename(staging, destination) {
-        let _ = fs::remove_dir(destination);
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    // A plain POSIX rename can replace a file, or an empty directory created by somebody else.
+    // Reserve our own empty destination before replacing it in one move.
+    if from.is_dir() {
+        fs::create_dir(to)?;
+    } else {
+        fs::File::create_new(to)?;
+    }
+    if let Err(error) = fs::rename(from, to) {
+        let _ = if from.is_dir() {
+            fs::remove_dir(to)
+        } else {
+            fs::remove_file(to)
+        };
         return Err(error);
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn publish_directory(staging: &Path, destination: &Path) -> std::io::Result<()> {
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let from = wide(staging);
-    let to = wide(destination);
+    let (from, to) = (wide(from), wide(to));
     // SAFETY: both buffers are NUL-terminated and alive for the call.
     // MoveFileW refuses an existing destination, including an empty directory.
     if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
@@ -297,6 +378,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read_to_string(dest.join("complete")).unwrap(), "ready");
+    }
+
+    #[test]
+    fn a_project_appears_in_a_directory_as_a_whole_or_not_at_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let names = || {
+            let entries = fs::read_dir(directory.path()).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        };
+        fs::write(directory.path().join("mine"), "mine").unwrap();
+        let render = |stage: &Path| {
+            fs::create_dir(stage.join("a"))?;
+            fs::write(stage.join("a/file"), "ours")?;
+            fs::write(stage.join("z"), "ours")?;
+            Ok(())
+        };
+        let result = publish_into(directory.path(), |stage| {
+            render(stage)?;
+            fs::create_dir(stage.join("mine"))?;
+            Ok(())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("already has mine.")
+        );
+        assert_eq!(names(), ["mine"]);
+        let result = publish_into(directory.path(), |stage| {
+            render(stage)?;
+            anyhow::bail!("simulated failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(names(), ["mine"]);
+        publish_into(directory.path(), render).unwrap();
+        assert_eq!(names(), ["a", "mine", "z"]);
+        assert_eq!(
+            fs::read_to_string(directory.path().join("mine")).unwrap(),
+            "mine"
+        );
     }
 
     #[test]

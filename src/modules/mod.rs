@@ -63,7 +63,8 @@ impl std::error::Error for Failure {}
 /// Shown below the list of commands. Each command explains the rest in its own `--help`.
 pub const OVERVIEW: &str = "\
 A new project:
-  salvo new <name>      Creates an API with Salvo 2.0, sqlx and Postgres: logins, migrations, API docs, tests
+  salvo new <name>      Creates an API with Salvo 2.0, sqlx and Postgres: logins, migrations, API docs, tests.
+                        `salvo new .` does it in the current directory
 
 In that project, or in any other with Salvo 2.0:
   salvo init            Once, unless `salvo new` made the project. Finds out how it is laid out

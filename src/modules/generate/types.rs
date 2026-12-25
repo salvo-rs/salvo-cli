@@ -34,8 +34,18 @@ pub enum RustType {
 pub struct Struct {
     pub name: String,
     pub fields: Vec<Field>,
-    /// The object is there if this field is not null.
-    pub key: Option<String>,
+    pub presence: Presence,
+}
+
+/// How to tell whether an object is there, after an outer join that may find no row for it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Presence {
+    Always,
+    /// If this field is not null, by its Rust name. Without the object it would be null, and never
+    /// otherwise.
+    Key(String),
+    /// If one of these columns is not null.
+    Any(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +79,15 @@ impl Field {
             RustType::Struct(object) => object.fields.iter().flat_map(Self::types).collect(),
             _ => vec![item],
         }
+    }
+}
+
+/// Also for a domain over an array.
+pub fn is_array(info: &PgTypeInfo) -> bool {
+    match info.kind() {
+        PgTypeKind::Array(_) => true,
+        PgTypeKind::Domain(base) => is_array(base),
+        _ => false,
     }
 }
 

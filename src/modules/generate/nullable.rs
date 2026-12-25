@@ -333,6 +333,13 @@ fn never_null(expr: &Expr) -> bool {
         Expr::Value(value) => !matches!(value.value, Value::Null | Value::Placeholder(_)),
         Expr::Nested(inner) => never_null(inner),
         Expr::Cast { expr, .. } => never_null(expr),
+        // `array(select …)` is empty without rows.
+        Expr::Function(function)
+            if matches!(function.args, FunctionArguments::Subquery(_))
+                && last(&function.name) == "array" =>
+        {
+            true
+        }
         Expr::Exists { .. }
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)

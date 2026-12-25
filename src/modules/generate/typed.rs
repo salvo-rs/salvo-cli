@@ -11,9 +11,11 @@ use super::nullable::{Hint, hints, hints_inside, parse};
 use super::postgres::{Database, Description, Problem, ResultColumn};
 use super::private::Rules;
 use super::query_file::{Query, Returns, Source};
-use super::sql::{Param, Placeholder, Sql, Style};
+use super::sql::{Nested, Param, Placeholder, Sql, Style};
 use super::trace;
-use super::types::{Enums, Field, RustType, Struct, pascal_case, rust_name, singular};
+use super::types::{
+    Enums, Field, Presence, RustType, Struct, is_array, pascal_case, rust_name, singular,
+};
 
 /// A query and what the database says about it.
 pub struct Typed<'a> {
@@ -48,7 +50,7 @@ impl<'a> Typed<'a> {
         let table = |param: usize, alias: &str| list_table(sql, &types, param, alias);
         let mut lists = Vec::new();
         if !sql.nested.is_empty() {
-            lists = rows_in_lists(sql, &table, database, rules, enums).await?;
+            lists = rows_in_lists(query, &table, database, rules, enums).await?;
         }
         if !sql.nested.is_empty() || sql.params.iter().any(Param::is_list) {
             let aggregates: Vec<String> = lists
@@ -74,7 +76,7 @@ impl<'a> Typed<'a> {
             query,
             text,
             params,
-            columns: fields(&prefix(query), &all(&leaves), &lists, 0, false)?,
+            columns: fields(&row_name(query), &all(&leaves), &lists, 0, false)?,
         };
         typed.check()?;
         Ok(typed)
@@ -139,8 +141,22 @@ impl<'a> Typed<'a> {
         self.query.sources.values().any(|used| used == source)
     }
 
+    /// The type of the user's id, for code that imports nothing.
+    pub fn login_type(&self) -> Option<String> {
+        let mut params = self.query.sql.params.iter().zip(&self.params);
+        let (_, field) = params
+            .find(|(param, _)| self.query.sources.get(&param.name) == Some(&Source::Login))?;
+        Some(match field.ty {
+            RustType::Uuid => "sqlx::types::Uuid".into(),
+            RustType::I16 | RustType::I32 | RustType::I64 | RustType::String => {
+                field.ty.owned(false)
+            }
+            _ => return None,
+        })
+    }
+
     pub fn needs_login(&self) -> bool {
-        self.query.sources.values().any(Source::is_caller)
+        self.query.needs_login()
     }
 
     /// Whether the query function takes a struct instead of a single value.
@@ -166,18 +182,14 @@ impl<'a> Typed<'a> {
     }
 
     pub fn row_name(&self) -> String {
-        self.query
-            .row
-            .clone()
-            .unwrap_or_else(|| format!("{}Row", self.type_name()))
+        row_name(self.query)
     }
 }
 
-/// How the names of the structs in a row start: `PostAuthor` is in `Post`, and `GetPostAuthor` in
-/// `GetPostRow`.
-fn prefix(query: &Query) -> String {
+/// Also how the names of the structs in it start: `PostAuthor` is in `Post`.
+fn row_name(query: &Query) -> String {
     let row = query.row.clone();
-    row.unwrap_or_else(|| pascal_case(&query.name))
+    row.unwrap_or_else(|| format!("{}Row", pascal_case(&query.name)))
 }
 
 /// `CreatePostsPost` for `:posts` in `create_posts`.
@@ -229,7 +241,7 @@ fn params(query: &Query, types: &[PgTypeInfo], enums: &mut Enums) -> Result<Vec<
         let item = Struct {
             name: item_name(query, &param.name),
             fields,
-            key: None,
+            presence: Presence::Always,
         };
         params.push(Field {
             name,
@@ -281,11 +293,11 @@ fn list_table(sql: &Sql, types: &[PgTypeInfo], param: usize, alias: &str) -> Str
             Placeholder::Field(of, _) if *of == param => {
                 let short = format!("a{number}");
                 // The arrays of `unnest` have no arrays inside, because Postgres would join them.
-                if let Some(item) = ty.strip_suffix("[]") {
+                if is_array(info) {
                     has_arrays = true;
                     arrays.push(format!("${number}::jsonb[]"));
                     columns.push(format!(
-                        "(select v from jsonb_to_record(jsonb_build_object('v', {short})) as r (v {item}[])) as {name}"
+                        "(select v from jsonb_to_record(jsonb_build_object('v', {short})) as r (v {ty})) as {name}"
                     ));
                 } else {
                     arrays.push(format!("${number}::{ty}[]"));
@@ -457,12 +469,13 @@ fn leaves(
 /// The columns of every list of rows. Postgres is asked for all of them at once, in a query that
 /// has them as columns of its own.
 async fn rows_in_lists(
-    sql: &Sql,
+    query: &Query,
     table: &dyn Fn(usize, &str) -> String,
     database: &mut Database,
     rules: &Rules,
     enums: &mut Enums,
 ) -> Result<Vec<Vec<Leaf>>, Problem> {
+    let sql = &query.sql;
     for list in &sql.nested {
         if list.columns.len() > MAX_COLUMNS {
             return Err(Problem::Query(format!(
@@ -489,6 +502,7 @@ async fn rows_in_lists(
         },
     });
     let found = database.describe(sql, &text).await?;
+    let private = rules.private_columns(&text, &found);
     let traced = parse(&text).and_then(|statement| trace::results(&statement, rules));
     let not_null: BTreeMap<_, _> = traced
         .iter()
@@ -506,16 +520,20 @@ async fn rows_in_lists(
             },
         );
         let hints = hints_inside(&text, &rows, list.columns.len());
+        let is_allowed = query.allow_private.contains(&outermost(sql, index).name);
         let mut leaves = Vec::new();
         for ((number, name), hint) in list.columns.iter().enumerate().zip(hints) {
+            let mut hidden = false;
             let content = match list_in(sql, index, number) {
                 Some(inner) => Content::Rows(inner),
                 None => {
                     let alias = alias(index, number);
-                    let column = found.columns.iter().find(|column| column.name == alias);
-                    let column = column.ok_or_else(|| {
+                    let mut columns = found.columns.iter().zip(&private);
+                    let column = columns.find(|(column, _)| column.name == alias);
+                    let (column, is_private) = column.ok_or_else(|| {
                         format!("the list `{}` has to be a column of the result", list.name)
                     })?;
+                    hidden = *is_private && !is_allowed;
                     Leaf::value(name, &column.info, enums)?
                 }
             };
@@ -532,12 +550,19 @@ async fn rows_in_lists(
                 column: format!("c{}", number + 1),
                 not_null: not_null.get(&alias(index, number)) == Some(&true),
                 hint,
+                hidden,
                 ..Leaf::new(name, content)?
             });
         }
         lists.push(leaves);
     }
     Ok(lists)
+}
+
+/// The list around all others that this one is in, or the list itself.
+fn outermost(sql: &Sql, list: usize) -> &Nested {
+    let list = &sql.nested[list];
+    list.parent.map_or(list, |parent| outermost(sql, parent))
 }
 
 /// The list that is this column of another list.
@@ -620,14 +645,20 @@ fn fields(
             let parts = parts
                 .filter(|part| part.path.len() > depth + 1 && part.path[depth] == leaf.path[depth]);
             let parts: Vec<_> = parts.collect();
-            let key = key(&parts, depth + 1);
+            let presence = presence(&parts, depth + 1);
             field.column = String::new();
-            field.optional = key.is_some();
+            field.optional = presence != Presence::Always;
             field.hidden = false;
             field.ty = RustType::Struct(Struct {
-                fields: self::fields(&name, &parts, lists, depth + 1, key.is_some())?,
+                fields: self::fields(
+                    &name,
+                    &parts,
+                    lists,
+                    depth + 1,
+                    matches!(presence, Presence::Key(_)),
+                )?,
                 name,
-                key,
+                presence,
             });
         } else {
             field.ty = match &leaf.content {
@@ -637,7 +668,7 @@ fn fields(
                     RustType::Vec(Box::new(RustType::Struct(Struct {
                         fields: self::fields(&name, &all(&lists[*index]), lists, 0, false)?,
                         name,
-                        key: None,
+                        presence: Presence::Always,
                     })))
                 }
             };
@@ -645,6 +676,27 @@ fn fields(
         fields.push(field);
     }
     Ok(fields)
+}
+
+fn presence(parts: &[&Leaf], depth: usize) -> Presence {
+    if let Some(key) = key(parts, depth) {
+        return Presence::Key(key);
+    }
+    let is_value = |part: &&&Leaf| matches!(part.content, Content::Value(_));
+    // Only an outer join makes a column null that the table says is never null.
+    let may_be_missing = parts.iter().filter(is_value).any(|part| {
+        part.path.len() == depth + 1
+            && part.not_null
+            && part.overruled.is_none()
+            && part.is_optional(false)
+    });
+    let mut values = parts.iter().filter(is_value);
+    if may_be_missing && values.all(|part| part.is_optional(false)) {
+        let values = parts.iter().filter(is_value);
+        Presence::Any(values.map(|part| part.column.clone()).collect())
+    } else {
+        Presence::Always
+    }
 }
 
 /// The field that says whether an object is there. All of the object comes from one table, in which
@@ -676,13 +728,22 @@ fn as_json(fields: &[Field]) -> String {
         let value = match &field.ty {
             RustType::Struct(object) => {
                 let value = as_json(&object.fields);
-                let key = object
-                    .fields
-                    .iter()
-                    .find(|it| Some(&it.name) == object.key.as_ref());
-                match key {
-                    Some(key) => format!("case when x.{} is not null then {value} end", key.column),
-                    None => value,
+                let columns = match &object.presence {
+                    Presence::Always => Vec::new(),
+                    Presence::Key(key) => {
+                        let fields = object.fields.iter().filter(|field| field.name == *key);
+                        fields.map(|field| field.column.clone()).collect()
+                    }
+                    Presence::Any(columns) => columns.clone(),
+                };
+                let columns: Vec<_> = columns.iter().map(|column| format!("x.{column}")).collect();
+                match columns.as_slice() {
+                    [] => value,
+                    [only] => format!("case when {only} is not null then {value} end"),
+                    _ => {
+                        let columns = columns.join(", ");
+                        format!("case when num_nonnulls({columns}) > 0 then {value} end")
+                    }
                 }
             }
             // Many readers of JSON would turn a number into one with less precision.

@@ -388,11 +388,12 @@ impl Reader<'_> {
                     );
                 };
                 let param = sql.param(name);
-                let index = find_or_add(&mut sql.params[param].fields, &unquote(field.text));
+                let name = fold(field.text);
+                let index = find_or_add(&mut sql.params[param].fields, &name);
                 let suffix = self.suffix(at + 3);
-                if self.items.contains(&at) && !suffix.sent {
-                    let end = self.end_of_column(suffix.end);
-                    column = end.map(|end| (end, unquote(field.text)));
+                if let Some(parentheses) = self.starts_column(at).filter(|_| !suffix.sent) {
+                    let end = self.end_of_column(suffix.end, parentheses);
+                    column = end.map(|end| (end, name));
                 }
                 let field = &mut sql.params[param].fields[index];
                 field.optional |= suffix.optional || suffix.sent;
@@ -448,29 +449,40 @@ impl Reader<'_> {
         Ok(pieces)
     }
 
+    /// How many parentheses are open before a value, if a column starts with it.
+    fn starts_column(&self, mut at: usize) -> Option<usize> {
+        let mut parentheses = 0;
+        while !self.items.contains(&at) {
+            at = self.tokens[..at]
+                .iter()
+                .rposition(|token| token.kind != Kind::Space)?;
+            if self.tokens[at].text != "(" {
+                return None;
+            }
+            parentheses += 1;
+        }
+        Some(parentheses)
+    }
+
     /// The token after a value and its casts, if the column ends there without a name of its own.
-    fn end_of_column(&self, mut end: usize) -> Option<usize> {
-        let text = |at: usize| self.tokens.get(at).map_or("", |token| token.text);
-        while text(end) == "::" {
-            end += 2;
-            // `timestamp with time zone`
-            while let Some(at) = next(self.tokens, end)
-                && ["precision", "varying", "with", "without", "time", "zone"]
-                    .iter()
-                    .any(|word| self.tokens[at].is_word(word))
-            {
-                end = at + 1;
+    fn end_of_column(&self, mut end: usize, mut parentheses: usize) -> Option<usize> {
+        while let Some(at) = next(self.tokens, end) {
+            match self.tokens[at].text {
+                "::" => end = self.end_of_type(at + 1)?,
+                ")" if parentheses > 0 => {
+                    parentheses -= 1;
+                    end = at + 1;
+                }
+                _ => break,
             }
-            // `varchar(20)[]`
-            while ["(", "["].contains(&text(end)) {
-                let close = (end..self.tokens.len()).find(|at| [")", "]"].contains(&text(*at)));
-                end = close? + 1;
-            }
+        }
+        if parentheses > 0 {
+            return None;
         }
         let Some(after) = next(self.tokens, end) else {
             return Some(end);
         };
-        let ends = [",", ")"].contains(&text(after))
+        let ends = [",", ")"].contains(&self.tokens[after].text)
             || [
                 "from",
                 "where",
@@ -490,6 +502,44 @@ impl Reader<'_> {
             .iter()
             .any(|word| self.tokens[after].is_word(word));
         ends.then_some(end)
+    }
+
+    /// The token after the name of a type: `uuid`, `auth.level`, `numeric(10, 2)[]`,
+    /// `timestamp(3) with time zone`.
+    fn end_of_type(&self, start: usize) -> Option<usize> {
+        let word = |at: usize| {
+            let token = next(self.tokens, at).map(|at| (at + 1, self.tokens[at]));
+            token.map_or((at, String::new()), |(end, token)| {
+                (end, token.text.to_lowercase())
+            })
+        };
+        let close = |at: usize, bracket: &str| {
+            let mut tokens = self.tokens[at..].iter();
+            tokens
+                .position(|token| token.text == bracket)
+                .map(|length| at + length + 1)
+        };
+        let mut end = next(self.tokens, start).filter(|at| self.tokens[*at].is_name())? + 1;
+        let is_interval = self.tokens[end - 1].is_word("interval");
+        while self.tokens.get(end).is_some_and(|token| token.text == ".") {
+            end = next(self.tokens, end + 1)? + 1;
+        }
+        loop {
+            let (after, text) = word(end);
+            end = match text.as_str() {
+                "precision" | "varying" | "array" => after,
+                "year" | "month" | "day" | "hour" | "minute" | "second" | "to" if is_interval => {
+                    after
+                }
+                "with" | "without" if word(after).1 == "time" => {
+                    let (zone, _) = word(after);
+                    word(zone).0
+                }
+                "(" => close(after, ")")?,
+                "[" => close(after, "]")?,
+                _ => return Some(end),
+            };
+        }
     }
 
     /// `?` and `.sent` after a name.
@@ -653,7 +703,13 @@ fn lists<'a>(tokens: &[Token<'a>]) -> Result<Found<'a>> {
             _ => String::new(),
         };
         let is_empty = std::mem::take(&mut part.is_empty);
-        if part.wants_column && !["distinct", "all"].contains(&word.as_str()) {
+        // `select distinct on (…) id`
+        let is_distinct_on = match previous {
+            "distinct" => word == "on",
+            "distinct on" => token.text == "(",
+            _ => false,
+        };
+        if part.wants_column && !["distinct", "all"].contains(&word.as_str()) && !is_distinct_on {
             part.wants_column = false;
             columns.insert(at);
         }
@@ -676,7 +732,8 @@ fn lists<'a>(tokens: &[Token<'a>]) -> Result<Found<'a>> {
             }
             _ => match word.as_str() {
                 "select" | "with" | "insert" | "update" | "delete" | "merge" | "values" => {
-                    if is_empty || part.is_statement {
+                    // `timestamp with time zone`
+                    if is_empty || (part.is_statement && word != "with") {
                         part = Part {
                             is_statement: true,
                             in_columns: word == "select",
@@ -707,6 +764,7 @@ fn lists<'a>(tokens: &[Token<'a>]) -> Result<Found<'a>> {
         }
         previous = match word.as_str() {
             "distinct" => "distinct",
+            "on" if previous == "distinct" => "distinct on",
             _ => "",
         };
     }
@@ -716,6 +774,11 @@ fn lists<'a>(tokens: &[Token<'a>]) -> Result<Found<'a>> {
 fn list<'a>(tokens: &[Token<'a>], at: usize) -> Result<List<'a>> {
     let name = &tokens[at].text[1..];
     let mut alias = next(tokens, at + 1);
+    if alias.is_some_and(|at| tokens[at].text == "?") {
+        bail!(
+            "the list `:{name}` cannot be left out, write it without `?`. A client that has nothing sends `[]`"
+        );
+    }
     if alias.is_some_and(|at| tokens[at].is_word("as")) {
         alias = alias.and_then(|at| next(tokens, at + 1));
     }

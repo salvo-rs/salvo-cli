@@ -29,6 +29,8 @@ pub struct Query {
     pub sources: BTreeMap<String, Source>,
     /// Private columns that clients of this route may see.
     pub allow_private: Vec<String>,
+    /// The route needs a login, also when the SQL does not ask who it is.
+    pub login: bool,
     pub sql: Sql,
 }
 
@@ -85,6 +87,8 @@ struct Entry {
     params: BTreeMap<String, Setting>,
     #[serde(default)]
     allow_private: Vec<String>,
+    #[serde(default)]
+    login: bool,
     sql: String,
 }
 
@@ -337,6 +341,7 @@ impl Query {
             row: entry.row,
             sources,
             allow_private: entry.allow_private,
+            login: entry.login,
             sql,
         };
         query.check()?;
@@ -375,6 +380,9 @@ impl Query {
                 list.name
             );
         }
+        if self.route.is_none() && self.login {
+            bail!("login only applies to a query with a route");
+        }
         if self.route.is_none() && !self.sources.is_empty() {
             bail!(
                 "params only applies to a query with a route, others get every value from the caller"
@@ -412,11 +420,17 @@ impl Query {
 
     /// Applies the settings for all queries. Without a route the caller gives every value.
     pub fn apply(&mut self, defaults: &BTreeMap<String, Source>) -> Result<()> {
+        // Someone who writes `:USER_ID` means the same.
+        let default = |name: &str| {
+            let mut defaults = defaults.iter();
+            let found = defaults.find(|(other, _)| other.eq_ignore_ascii_case(name));
+            found.map(|(_, source)| source)
+        };
         if self.route.is_some() {
             for param in &self.sql.params {
                 let name = &param.name;
                 for field in param.fields.iter().map(|field| &field.name) {
-                    if defaults.contains_key(field)
+                    if default(field).is_some()
                         && !self.sources.contains_key(&format!("{name}.{field}"))
                     {
                         bail!(
@@ -426,7 +440,7 @@ impl Query {
                         );
                     }
                 }
-                let Some(source) = defaults.get(name) else {
+                let Some(source) = default(name) else {
                     continue;
                 };
                 if self.sources.contains_key(name) {
@@ -457,6 +471,11 @@ impl Query {
         }
         self.sources.retain(|_, source| *source != Source::Client);
         Ok(())
+    }
+
+    /// Whether the route answers 401 without a login.
+    pub fn needs_login(&self) -> bool {
+        self.login || self.sources.values().any(Source::is_caller)
     }
 
     pub fn is_in_path(&self, param: &str) -> bool {
@@ -554,6 +573,11 @@ mod tests {
         };
         let login = Ok(BTreeMap::from([("user_id".to_owned(), Source::Login)]));
         let nothing = Ok(BTreeMap::new());
+        let shouted = sources("[a]\nsql = 'select :USER_ID'\nroute = 'GET /a'");
+        assert_eq!(
+            shouted,
+            Ok(BTreeMap::from([("USER_ID".to_owned(), Source::Login)]))
+        );
         let sql = "sql = 'select :user_id'";
         assert_eq!(sources(&format!("[a]\n{sql}\nroute = 'GET /a'")), login);
         assert_eq!(sources(&format!("[a]\n{sql}")), nothing);

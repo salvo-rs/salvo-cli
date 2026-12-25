@@ -74,15 +74,22 @@ exist for the client, and other fields in the request are ignored.
 Joins, lists and batches. `salvo generate --examples` prints complete queries for all of this: reading from several
 tables, creating, updating, upserting and deleting many rows, and saving a row together with its children.
   u.id as "author.id", u.name as "author.name"
-           An object `author`. After a left join it is null when there is no such row.
+           An object `author`. After a left join it is null when there is no such row. Select a column that is
+           never null otherwise, such as the id, or nobody can tell.
   array(select c.id, c.body from comments c where …) as comments
-           A list of objects. It has to be a column of the result itself.
+           A list of objects. It has to be a column of the result itself. With one column, as in
+           `array(select t.name …) as tags`, it is a list of plain values.
   insert into posts (title, body) select p.title, p.body? from :posts p
            `:posts` is a list of objects from the client, here {"posts": [{"title": "…", "body": "…"}]}. In the SQL it
            is a table with the fields that the SQL names, for `from`, `join` and `using` in any statement. One
-           statement handles the whole list, so it is fast, and either all of it happens or nothing.
+           statement handles the whole list, so it is fast, and either all of it happens or nothing. The list
+           itself cannot be optional, a client that has nothing sends [].
   where id = any(:ids)
            A list of single values.
+  order by id for update
+           Requests that change many rows lock them in the same order this way, as in the examples. Otherwise two of
+           them can end in a deadlock, and one answers 409.
+A request with a list may have 1 MiB, others 64 KiB. The hoop `salvo::http::request::SecureMaxSize` changes that.
 
 Keys:
   sql      `:name` is a parameter, `:name?` one that may be left out and is then null. `coalesce(:name?, name)`
@@ -92,11 +99,13 @@ Keys:
            refused, unless they come from a subquery that has the names.
   returns  "one" (404 without a row) or "many". When the SQL returns no columns, "count" answers how many rows
            changed, as in {"count": 2}. Without `returns` the route then answers 204, or 404 when it has a parameter
-           in the path and no row matched.
+           in the path and no row matched. With a list of objects it is always 204, use "count" to tell.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
   summary  What it does, for the function and the API docs.
   row      Name of the row struct. Queries in one file that return the same columns can share it.
+  login    `login = true` makes the route answer 401 without a login, also when the SQL has no `:user_id`. The output of
+           `salvo generate` says for each route whether it is "login" or "public".
   params   Only with a route: parameters that the client must not choose.
            "login"   the id of the user who is logged in, 401 without a login. Limits a query to the user's own
                      rows: `where id = :id and user_id = :user_id`
@@ -106,9 +115,11 @@ Keys:
            "client"  the client may choose, although [generate.params] in salvo.toml says something else
   allow_private  Columns that this route returns although they are private in salvo.toml.
 
-Types come from the database in DATABASE_URL, which needs the current schema. Queries are prepared
-there but never executed. End a column alias with `!` or `?` to overrule whether it can be null, as in
-`sum(price) as "total!"`. An array becomes a `Vec<T>` and must not contain null: collect with
+Types come from the database in DATABASE_URL. It needs the current tables, which `salvo generate` does not create: write
+them in `migrations/0001_<name>.sql` and run `cargo run -- migrate` in a project from `salvo new`, elsewhere
+`sqlx migrate run` from sqlx-cli, or `sqlx::migrate!().run(&pool)` in `main`. Queries are prepared there but never
+executed. `numeric` is text in JSON, "9.99", so that no digit gets lost. End a column alias with `!` or `?` to overrule
+whether it can be null, as in `sum(price) as "total!"`. An array becomes a `Vec<T>` and must not contain null: collect with
 `array_agg(x) filter (where x is not null)`. In a slice, put a space between the colon and a
 parameter: `tags[1: :last]`.
 
@@ -169,6 +180,9 @@ struct Generated {
     /// E.g. `users::list_users`.
     function: String,
     route: Option<String>,
+    /// Whether the route answers 401 without a login. Only for a route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<bool>,
 }
 
 pub fn run(args: &Args) -> Result<Report> {
@@ -221,13 +235,16 @@ pub fn run(args: &Args) -> Result<Report> {
     let uses_login = typed
         .iter()
         .flatten()
-        .any(|typed| typed.uses(&Source::Login));
+        .any(|typed| typed.query.login || typed.uses(&Source::Login));
+    let bearer = config.generate.login.is_none() && config.modules.contains_key("jwt-auth");
+    let login_type = typed.iter().flatten().find_map(Typed::login_type);
     let settings = Settings {
+        login_type: login_type.or_else(|| bearer.then(|| "String".to_owned())),
         error_module,
         login: uses_login
             .then(|| login(&root, &config, package))
             .transpose()?,
-        bearer: config.generate.login.is_none() && config.modules.contains_key("jwt-auth"),
+        bearer,
         schemas: Schemas::new(&files, &typed, &enums),
     };
 
@@ -279,6 +296,7 @@ pub fn run(args: &Args) -> Result<Report> {
                         .route
                         .as_ref()
                         .map(|route| format!("{} {}", route.method, route.path)),
+                    login: query.route.is_some().then(|| query.needs_login()),
                 })
             })
             .collect(),
@@ -317,7 +335,8 @@ fn mounting_steps(module: &str, settings: &Settings, needs_login: bool) -> [Stri
         format!(
             "Mount the routes with `.push({module}::router(pool))`, after \
              `let pool = sqlx::PgPool::connect(&std::env::var(\"DATABASE_URL\")?).await?;`. \
-             The tables have to exist, `salvo generate` does not run migrations."
+             The tables have to exist, `salvo generate` does not run migrations. Routes marked (public) need no login, \
+             `login = true` in the query changes that."
         ),
         format!(
             "Handlers of your own can call the functions in `{module}` and return `{}::QueryError` too. They get the \
@@ -753,7 +772,12 @@ impl Display for Report {
         for query in &self.queries {
             write!(f, "\n  {}", query.function)?;
             if let Some(route) = &query.route {
-                write!(f, "  {route}")?;
+                let access = if query.login == Some(true) {
+                    "login"
+                } else {
+                    "public"
+                };
+                write!(f, "  {route}  ({access})")?;
             }
         }
         if !self.files.is_empty() {

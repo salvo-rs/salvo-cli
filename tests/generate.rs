@@ -21,6 +21,7 @@ warnings = "deny"
 const SCHEMA: &str = r#"
 create extension citext;
 create type user_role as enum ('admin', 'member', 'read-only');
+create domain tag_list as text[];
 create table teams (id uuid primary key default uuidv7(), name text not null);
 create table users (
     id uuid primary key,
@@ -485,6 +486,7 @@ fn the_generated_api_works() {
     assert_eq!(report["status"], "generated");
     assert_eq!(report["module"], "crate::queries");
     assert_eq!(report["queries"][0]["route"], "POST /orders");
+    assert_eq!(report["queries"][0]["login"], true);
     let next = report["next"].to_string();
     assert!(next.contains("crate::queries::router(pool)"));
     assert_eq!(next.matches("cargo add dotenvy").count(), 1, "{next}");
@@ -948,6 +950,18 @@ fn explains_what_it_needs_before_it_starts() {
             "cannot be in the path",
         ),
         ("sql = 'insert into a select * from :list'", "an alias"),
+        (
+            "route = 'POST /12'\nsql = 'insert into orders (user_id, amount) select O.USER_ID, O.Amount from :orders O'",
+            "says where `:user_id` comes from, but in the list `:orders`",
+        ),
+        (
+            "sql = 'insert into teams (name) select t.name from :teams? t'",
+            "cannot be left out",
+        ),
+        (
+            "sql = 'delete from teams'\nlogin = true",
+            "login only applies to a query with a route",
+        ),
     ];
     for (query, expected) in cases {
         let root = demo(&[("queries/a.toml", &format!("[x]\n{query}\n"))]);
@@ -1083,20 +1097,23 @@ async fn the_examples_do_what_they_say() {
     let (_, made) = api.send("POST", "/posts/batch", ANN, json!({"posts": made})).await;
     let crowd: Vec<_> = made.as_array().unwrap().iter().map(|post| json!({"id": post["id"], "title": "Crowd"})).collect();
     let keys: Vec<_> = (0..300).map(|n| json!({"key": format!("crowd {n}"), "value": "1"})).collect();
-    let requests = (0..24).map(|n| {
+    let requests = (0..30).map(|n| {
         let mix = |list: &[Value]| {
             let mut list = list.to_vec();
-            list.rotate_left(n * 12);
+            list.rotate_left(n * 10);
             if n % 2 == 0 {
                 list.reverse();
             }
             list
         };
+        let ids = |count: usize| mix(&crowd).iter().take(count).map(|post| post["id"].clone()).collect::<Vec<_>>();
         let (method, path, list) = [
+            ("POST", "/posts/tag", json!({"ids": ids(300), "tag": format!("tag {n}")})),
+            ("POST", "/posts/delete", json!({"ids": ids(100)})),
             ("PATCH", "/posts/batch", json!({"posts": mix(&crowd)})),
             ("PUT", "/posts/batch", json!({"posts": mix(&crowd)})),
             ("PUT", "/settings", json!({"settings": mix(&keys)})),
-        ][n % 3].clone();
+        ][n % 5].clone();
         let api = &api;
         async move { api.send(method, path, ANN, list).await.0 }
     });
@@ -1107,6 +1124,8 @@ async fn the_examples_do_what_they_say() {
 
     // A deadlock with something else: nothing happens, and the client may try again.
     let mut other = pool.begin().await.unwrap();
+    // The request is the one that gives up.
+    sqlx::query("set local deadlock_timeout = '1min'").execute(&mut *other).await.unwrap();
     let touch = "update posts set tags = tags where id = $1::uuid";
     sqlx::query(touch).bind(two).execute(&mut *other).await.unwrap();
     let both = json!({"posts": [{"id": one, "title": "?"}, {"id": two, "title": "?"}]});
@@ -1145,10 +1164,15 @@ async fn the_examples_do_what_they_say() {
     // A row and its children in one request.
     let post = json!({"title": "Four", "comments": [{"body": "First!"}, {"body": "Second"}]});
     let (status, four) = api.send("POST", "/posts", ANN, post).await;
-    assert_eq!((status, &four["comments"]), (200, &json!(2)), "{four}");
+    assert_eq!((status, &four["title"]), (200, &json!("Four")), "{four}");
+    assert_eq!((&four["comments"][0]["body"], &four["comments"][1]["body"]), (&json!("First!"), &json!("Second")));
+    let edits = json!({"comments": [{"id": four["comments"][1]["id"], "body": "2nd"}]});
+    assert_eq!(api.send("PATCH", "/comments/batch", BOB, edits.clone()).await, (200, json!({"count": 0})));
+    assert_eq!(api.send("PATCH", "/comments/batch", ANN, edits).await, (200, json!({"count": 1})));
+    assert_eq!(api.number("select count(*) from comments where body = '2nd'").await, 1);
     let four = four["id"].as_str().unwrap();
     let empty = json!({"title": "Five", "comments": []});
-    assert_eq!(api.send("POST", "/posts", ANN, empty).await.1["comments"], 0);
+    assert_eq!(api.send("POST", "/posts", ANN, empty).await.1["comments"], json!([]));
 
     // Read them back: objects, lists in rows, and a comment whose writer is gone.
     sqlx::query("update comments set user_id = null where body = 'First!'").execute(&pool).await.unwrap();
@@ -1303,7 +1327,45 @@ select t.id, array(select u.id, u.email from users u where u.team_id = t.id) as 
 from teams t join users m on m.team_id = t.id group by t.id
 '''
 
+# What an outer join does not find is null, also when Postgres computes some of it or it is in a subquery.
+[newest]
+route = "GET /teams/newest"
+returns = "many"
+sql = '''
+select t.name, array(select u.name from users u where u.team_id = t.id) as names,
+  m.id as "member.id", upper(m.name) as "member.name", l.id as "last.id", l.name as "last.name", l.bio as "last.more.bio",
+  array(
+    select u.name, b.id as "boss.id", coalesce(b.name, b.bio) as "boss.name"
+    from users u left join users b on b.name = 'Boss' and u.team_id = t.id and u.role = 'member'
+    where u.team_id = t.id
+  ) as people
+from teams t left join users m on m.team_id = t.id
+left join lateral (select u.id, u.name, u.bio from users u where u.team_id = t.id order by u.id desc limit 1) l on true
+order by t.name
+'''
+
+[close_teams]
+route = "POST /teams/close"
+returns = "count"
+login = true
+sql = "delete from teams where id = any(:ids)"
+
+# Postgres names the columns of a subquery after the fields.
+[ways]
+returns = "many"
+sql = '''
+select s.n, s.role, s.id, s.other, s.at, s.name, s.size, s.tags::text[] as tags from (
+  select distinct on (w.n) W.N::int, w.role::public.user_role, (w.id)::uuid, w.other :: uuid,
+    w.at::timestamp(3) with time zone, w.name, ((w.size)::numeric(10, 2)), w.tags::tag_list
+  from :ways w order by w.n
+) s
+'''
+
 # Names that the generator uses inside, too.
+[max_size]
+returns = "one"
+sql = "select 1 as one"
+
 [points]
 returns = "many"
 sql = '''
@@ -1409,6 +1471,41 @@ async fn lists_and_objects_keep_every_type() {
     let admins: i64 = sqlx::query_scalar("select count(*) from users where role = 'admin'").fetch_one(&pool).await.unwrap();
     assert_eq!(admins, 1);
 
+    let (status, teams) = send(&service, "GET", "/teams/newest", Value::Null).await;
+    assert_eq!(status, 200, "{teams}");
+    let nothing = json!({"name": "Blue", "names": [], "member": null, "last": null, "people": []});
+    assert_eq!(teams[0], nothing);
+    assert_eq!(teams[1]["member"], json!({"id": ANN, "name": "ANN"}));
+    assert_eq!(teams[1]["last"], json!({"id": ANN, "name": "Ann", "more": {"bio": null}}));
+    // She is an admin by now.
+    assert_eq!(teams[1]["people"], json!([{"name": "Ann", "boss": null}]));
+    sqlx::query("update users set role = 'member'").execute(&pool).await.unwrap();
+    let newest = teams::newest(&pool).await.unwrap();
+    let names: &Vec<String> = &newest[1].names;
+    assert_eq!(names, &["Ann"]);
+    let boss = serde_json::to_value(&newest[1].people[0].boss).unwrap();
+    assert_eq!(boss, json!({"id": BOSS, "name": "Boss"}));
+
+    let ids = json!({"ids": vec![BOSS; 20_000]});
+    assert_eq!(send(&service, "POST", "/teams/close", ids.clone()).await, (200, json!({"count": 0})));
+    let close = TestClient::post("http://127.0.0.1/teams/close").json(&ids);
+    assert_eq!(close.send(&service).await.status_code, Some(StatusCode::UNAUTHORIZED));
+
+    let way = |n: i32, name: &str| teams::WaysWay {
+        n,
+        role: UserRole::Admin,
+        id: ANN.parse().unwrap(),
+        other: BOSS.parse().unwrap(),
+        at: "2026-01-02T03:04:05Z".parse().unwrap(),
+        name: name.into(),
+        size: "1.50".parse().unwrap(),
+        tags: vec!["a".into(), "b,c".into()],
+    };
+    let ways = teams::ways(&pool, &[way(2, "two"), way(1, "one"), way(1, "one")]).await.unwrap();
+    let ways = serde_json::to_value(&ways).unwrap();
+    assert_eq!((&ways[0]["name"], &ways[1]["name"], &ways[2]), (&json!("one"), &json!("two"), &Value::Null));
+    assert_eq!((&ways[0]["size"], &ways[0]["tags"]), (&json!("1.50"), &json!(["a", "b,c"])));
+
     let point = teams::PointsPoint { x: "1".into(), c1: "2".into(), a1: vec!["3".into()] };
     let points = teams::points(&pool, &[point]).await.unwrap();
     let list = json!([{"x": "1", "c1": "2", "a1": ["3"], "v": 1}]);
@@ -1416,6 +1513,7 @@ async fn lists_and_objects_keep_every_type() {
 
     let contacts = teams::contacts(&pool).await.unwrap();
     assert_eq!(contacts[0].people[0].email, "ann@x");
+    assert_eq!(serde_json::to_value(&contacts[0].people[0]).unwrap(), json!({"id": ANN}));
     assert_eq!(contacts[0].first.email.as_deref(), Some("ann@x"));
     let shown = serde_json::to_value(&contacts).unwrap();
     assert_eq!(shown[0], json!({"id": RED, "first": {"name": "Ann"}}));

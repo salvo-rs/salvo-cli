@@ -3,6 +3,7 @@
 //! Resolves names the way Postgres does, one scope for each query. Everything here returns `None`
 //! for SQL that it does not understand, and then the result may contain anything.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -16,15 +17,15 @@ use sqlparser::ast::{
 /// What a value may contain, directly or as the result of an expression.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Content {
-    /// A private column.
-    pub private: Option<String>,
+    /// The names of private columns.
+    pub private: BTreeSet<String>,
     /// All columns of this table, whichever it has. `*` for those that a `*` stands for.
     pub row: Option<String>,
 }
 
 impl Content {
     fn add(&mut self, other: &Self) {
-        self.private = self.private.take().or_else(|| other.private.clone());
+        self.private.extend(other.private.iter().cloned());
         self.row = self.row.take().or_else(|| other.row.clone());
     }
 
@@ -218,7 +219,7 @@ impl<'a> Scope<'a> {
         }
         let mut possible = possible?;
         if catalog.is_private(name) {
-            possible.private = Some(name.to_owned());
+            possible.private.insert(name.to_owned());
         }
         Some(possible)
     }
@@ -237,7 +238,7 @@ impl<'a> Scope<'a> {
         match relation.unknown() {
             Some(mut content) => {
                 if catalog.is_private(&column) {
-                    content.private = Some(column);
+                    content.private.insert(column);
                 }
                 Some(content)
             }
@@ -389,8 +390,9 @@ impl Tracer<'_> {
             let known = self.expressions[index].1.replace(Rc::new(columns.clone()));
             let size = |columns: &[Column]| {
                 let contents = columns.iter().map(|column| &column.content);
-                let contents = contents.flat_map(|content| [&content.private, &content.row]);
-                contents.flatten().count()
+                let sizes = contents
+                    .map(|content| content.private.len() + usize::from(content.row.is_some()));
+                sizes.sum::<usize>()
             };
             if known.is_none_or(|known| size(&known) >= size(&columns)) {
                 return Some(());

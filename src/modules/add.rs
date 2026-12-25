@@ -18,8 +18,8 @@ Examples:
   salvo add jwt-auth               # adds it and prints the steps that are left to you
 
 Adds the source, the crates and features it needs, `mod` declarations, and environment variables to
-.env.example. A generated secret goes to .env, and only if Git ignores that file. The source is yours to
-edit from then on. How to use it is explained at the top of the file.
+.env.example. If there is a .env that Git ignores, a new secret goes there, and otherwise the steps at the
+end say what to set. The source is yours to edit from then on. How to use it is explained at the top of the file.
 
 When it fails, nothing was changed:
   FILE_EXISTS           The project has a file with that name. Add the module with --as <other_name>
