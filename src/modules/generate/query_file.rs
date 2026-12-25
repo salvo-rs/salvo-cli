@@ -1,6 +1,6 @@
 //! Reads `queries/*.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +38,8 @@ pub struct Query {
     pub hoops: Vec<String>,
     /// What clients may send. `posts.title` for a field in a list.
     pub checks: BTreeMap<String, Limits>,
+    /// Those of them that are, at least in part, from the settings.
+    pub default_checks: BTreeSet<String>,
     /// Columns that the client can sort by. The first is the default.
     pub sort: Vec<SortKey>,
     pub page: Page,
@@ -122,7 +124,10 @@ impl Source {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "expected a query such as `[list_users]`. Before the first one there can only be `hoops`"
+)]
 struct Entry {
     summary: Option<String>,
     route: Option<String>,
@@ -137,7 +142,7 @@ struct Entry {
     #[serde(default)]
     hoops: Vec<String>,
     #[serde(default)]
-    check: BTreeMap<String, Check>,
+    check: BTreeMap<String, BTreeMap<String, Check>>,
     #[serde(default)]
     sort: Vec<String>,
     page: Option<Page>,
@@ -146,11 +151,13 @@ struct Entry {
 
 /// `check.title = { max = 200 }`, or `check.posts.title = { max = 200 }` for a field in a list.
 #[derive(Deserialize)]
-struct Check {
-    min: Option<Number>,
-    max: Option<Number>,
-    #[serde(flatten)]
-    fields: BTreeMap<String, Limits>,
+#[serde(
+    untagged,
+    expecting = "expected a number, or limits like `{ min = 1, max = 200 }` for a field of a list"
+)]
+enum Check {
+    Limit(Number),
+    Field(Limits),
 }
 
 #[derive(Deserialize)]
@@ -351,7 +358,9 @@ impl QueryFile {
     fn parse(&mut self, source: &str, problems: &mut Vec<String>) -> Result<()> {
         // The document keeps the order of the file, the map does not.
         let mut document: DocumentMut = source.parse()?;
-        if let Some(hoops) = document.remove("hoops") {
+        // It can also be a query with this name.
+        let has_hoops = document.get("hoops").is_some_and(|item| item.is_value());
+        if let Some(hoops) = has_hoops.then(|| document.remove("hoops")).flatten() {
             let hoops = toml_edit::de::from_str::<BTreeMap<String, Vec<String>>>(&format!(
                 "hoops = {hoops}"
             ))
@@ -415,11 +424,25 @@ impl Query {
             }
         }
         let mut checks = BTreeMap::new();
-        for (name, Check { min, max, fields }) in entry.check {
-            for (field, limits) in fields {
-                checks.insert(format!("{name}.{field}"), limits);
+        for (name, parts) in entry.check {
+            let mut limits = Limits::default();
+            let is_off = parts.is_empty();
+            for (part, check) in parts {
+                match (part.as_str(), check) {
+                    ("min", Check::Limit(number)) => limits.min = Some(number),
+                    ("max", Check::Limit(number)) => limits.max = Some(number),
+                    (_, Check::Limit(_)) => {
+                        bail!("check.{name}: there is `min` and `max`, but no `{part}`")
+                    }
+                    (_, Check::Field(limits)) => {
+                        checks.insert(format!("{name}.{part}"), limits);
+                    }
+                }
             }
-            checks.insert(name, Limits { min, max });
+            // `check.posts.title` says nothing about the list itself.
+            if is_off || !limits.is_none() {
+                checks.insert(name, limits);
+            }
         }
         check_hoops(&entry.hoops)?;
         let page = entry.page.unwrap_or_default();
@@ -443,6 +466,7 @@ impl Query {
             login: entry.login,
             hoops: entry.hoops,
             checks,
+            default_checks: BTreeSet::new(),
             sort,
             page,
             sql,
@@ -558,7 +582,7 @@ impl Query {
 
     /// Whether every check is about something that the client sends.
     fn check_limits(&self) -> Result<()> {
-        for (name, limits) in &self.checks {
+        for name in self.checks.keys() {
             let (list, field) = match name.split_once('.') {
                 Some((list, field)) => (list, Some(field)),
                 None => (name.as_str(), None),
@@ -567,8 +591,6 @@ impl Query {
             let param = param.filter(|param| {
                 field.is_none_or(|name| param.fields.iter().any(|field| field.name == name))
             });
-            // `check.posts.title` says nothing about the list itself.
-            let is_empty = limits.is_none() && field.is_none();
             let sent = |name: &str| {
                 self.sources
                     .get(name)
@@ -579,7 +601,6 @@ impl Query {
                 (None, Some(field)) => {
                     bail!("check.{name}: the SQL has no list `:{list}` with a field `{field}`")
                 }
-                _ if is_empty => {}
                 _ if self.is_in_path(name) => {
                     bail!(
                         "check.{name}: `{name}` is in the path, where a wrong value finds nothing"
@@ -607,7 +628,7 @@ impl Query {
                 .iter()
                 .map(|field| format!("{}.{}", param.name, field.name));
             names.extend(fields);
-            if !param.is_list() && !self.is_in_path(&param.name) {
+            if !self.is_in_path(&param.name) {
                 names.push(param.name.clone());
             }
         }
@@ -615,10 +636,26 @@ impl Query {
             let last = name.rsplit('.').next().unwrap_or(&name);
             let default = defaults.checks.iter();
             let mut default = default.filter(|(other, _)| other.eq_ignore_ascii_case(last));
-            if let Some((_, limits)) = default.next()
-                && !self.sources.contains_key(&name)
-            {
-                self.checks.entry(name).or_insert(*limits);
+            let Some((_, limits)) = default.next() else {
+                continue;
+            };
+            let is_sent = self
+                .sources
+                .get(&name)
+                .is_none_or(|source| *source == Source::Client);
+            let own = self.checks.get(&name).copied();
+            // `check.title = {}` turns it off.
+            if !is_sent || own.is_some_and(Limits::is_none) {
+                continue;
+            }
+            let own = own.unwrap_or_default();
+            let both = Limits {
+                min: own.min.or(limits.min),
+                max: own.max.or(limits.max),
+            };
+            if both != own {
+                self.checks.insert(name.clone(), both);
+                self.default_checks.insert(name);
             }
         }
         Ok(())
@@ -709,8 +746,8 @@ fn read_sql(source: &str, is_sorted: bool, is_page: bool) -> Result<(Sql, Option
     if !is_sorted && !is_page {
         return Ok((Sql::parse(source)?, None));
     }
-    let source = source.trim().trim_end_matches(';').trim_end();
     let clauses = Clauses::find(source)?;
+    let source = source[..clauses.end.unwrap_or(source.len())].trim_end();
     let key = if is_sorted {
         "sort"
     } else {
@@ -774,7 +811,9 @@ fn check_hoops(hoops: &[String]) -> Result<()> {
             Ok(expression) => is_path(&expression),
             Err(_) => false,
         };
-        if !is_fine {
+        // A comment would hide what comes after it.
+        let is_whole = syn::parse_str::<syn::Expr>(&format!("f({hoop})")).is_ok();
+        if !is_fine || !is_whole {
             bail!(
                 "hoops: {hoop:?} is not a path like \"crate::auth::require_admin\" or a call like \
                  \"crate::hoops::rate_limit::per_minute(60)\""
@@ -785,7 +824,7 @@ fn check_hoops(hoops: &[String]) -> Result<()> {
 }
 
 /// Also rules out Rust keywords.
-fn is_snake_case(name: &str) -> bool {
+pub fn is_snake_case(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .chars()

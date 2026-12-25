@@ -126,6 +126,12 @@ impl Limits {
         self.min.is_none() && self.max.is_none()
     }
 
+    /// Whether nothing above `max` is allowed.
+    pub fn is_within(self, max: i64) -> bool {
+        #[allow(clippy::cast_precision_loss, reason = "only for comparisons")]
+        self.max.is_some_and(|limit| limit.value() <= max as f64)
+    }
+
     /// Fails if a value of this type has no such limits.
     pub fn check(self, ty: &RustType) -> Result<(), String> {
         let is_number = match ty {

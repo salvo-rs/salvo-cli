@@ -820,6 +820,10 @@ fn every_wrong_query_is_explained_at_once() {
             "route = 'POST /24'\ncheck.teams.name.max = -1\nsql = 'insert into teams (name) select t.name from :teams t'",
             "check.teams.name: -1 is not a number of characters",
         ),
+        (
+            "returns = 'many'\nsort = ['people']\nsql = 'select id, array(select id, name from users) as people from teams'",
+            "sort has `people`, but that is a list of rows",
+        ),
     ];
     let file: String = cases
         .iter()
@@ -1071,6 +1075,14 @@ fn explains_what_it_needs_before_it_starts() {
             "expected a number",
         ),
         (
+            "route = 'POST /37'\ncheck.name = { mx = 3 }\nsql = 'delete from teams where name = :name'",
+            "check.name: there is `min` and `max`, but no `mx`",
+        ),
+        (
+            "route = 'POST /38'\nhoops = ['crate::a::b // c']\nsql = 'delete from teams'",
+            "is not a path like",
+        ),
+        (
             "route = 'POST /35'\nhoops = ['require_admin']\nsql = 'delete from teams'",
             "is not a path like",
         ),
@@ -1088,6 +1100,16 @@ fn explains_what_it_needs_before_it_starts() {
             "expected {expected} in {message}"
         );
     }
+
+    let root = demo(&[(
+        "queries/a.toml",
+        "login = true\n[x]\nsql = 'delete from teams'\n",
+    )]);
+    let (_, message) = code(&root, &["generate"]);
+    assert!(
+        message.contains("Before the first one there can only be `hoops`"),
+        "{message}"
+    );
 
     let query =
         "[x]\nroute = 'GET /{user_id}'\nreturns = 'one'\nsql = 'select :user_id::int as x'\n";
@@ -1740,16 +1762,23 @@ returns = "many"
 sort = ["name"]
 sql = "select name from teams limit :limit -- few"
 
+[all_teams]
+route = "GET /teams/all"
+returns = "many"
+sort = ["name"]
+sql = "select name from teams; -- everyone"
+
 [big_orders]
 returns = "page"
 sort = ["-amount"]
-sql = "select id, amount from orders where amount > :min"
+sql = "select id, amount from orders where amount > :min; -- newest first"
 
 [add_orders]
 route = "POST /orders"
 returns = "many"
 hoops = ["crate::rules::only(\"ann\")"]
-check.orders = { min = 1, max = 3 }
+check.orders.min = 1
+check.orders.type.max = 9
 sql = '''
 insert into orders (user_id, amount, due, "type")
 select :user_id, o.amount, o.due?, o.type from :orders o returning id
@@ -1864,21 +1893,21 @@ async fn pages_have_an_order_and_requests_have_limits() {
     let fields = api.wrong("POST", "/orders", json!({"orders": []})).await;
     assert_eq!(fields, json!({"orders": "needs 1 to 3 items"}));
     let blank = json!({"amount": 1, "type": " \t"});
-    let long = json!({"amount": 1, "type": "12345678901"});
+    let long = json!({"amount": 1, "type": "1234567890"});
     let fields = api.wrong("POST", "/orders", json!({"orders": [blank, one, long, one]})).await;
     assert_eq!(
         fields,
         json!({
             "orders": "needs 1 to 3 items",
-            "orders.0.type": "needs 1 to 10 characters",
-            "orders.2.type": "needs 1 to 10 characters",
+            "orders.0.type": "needs 1 to 9 characters",
+            "orders.2.type": "needs 1 to 9 characters",
         })
     );
     // What the hoop turned down and what was not valid changed nothing.
     assert_eq!(api.page("", "/id").await.0, 0);
 
     let order = |kind: &str, due: Option<&str>| json!({"amount": 2, "type": kind, "due": due});
-    let list = json!({"orders": [order("éééééééééé", Some("2030-01-02")), order("b", None), order("c", Some("2030-01-01"))]});
+    let list = json!({"orders": [order("ééééééééé", Some("2030-01-02")), order("b", None), order("c", Some("2030-01-01"))]});
     let (status, ids) = api.send("POST", "/orders", "ann", list).await;
     assert_eq!(status, 200, "{ids}");
     let list = json!({"orders": [order("b", None), order("b", Some("2030-01-03"))]});
@@ -1889,7 +1918,7 @@ async fn pages_have_an_order_and_requests_have_limits() {
     let kinds = |list: &[&str]| list.iter().map(|kind| json!(kind)).collect::<Vec<_>>();
     assert_eq!(api.page("", "/type").await, (5, kinds(&["b", "b"])));
     assert_eq!(api.page("page=2", "/type").await, (5, kinds(&["c", "b"])));
-    assert_eq!(api.page("page=3", "/type").await, (5, kinds(&["éééééééééé"])));
+    assert_eq!(api.page("page=3", "/type").await, (5, kinds(&["ééééééééé"])));
     assert_eq!(api.page("page=4", "/type").await, (5, vec![]));
     assert_eq!(api.page("page=9223372036854775807&size=5", "/type").await, (5, vec![]));
     assert_eq!(api.page("size=5", "/type").await.1.len(), 5);
@@ -1919,6 +1948,8 @@ async fn pages_have_an_order_and_requests_have_limits() {
     assert_eq!(api.send("GET", "/teams", "", Value::Null).await.1, teams);
     let teams = json!({"items": [{"name": "Green"}], "total": 3});
     assert_eq!(api.send("GET", "/teams?page=2&size=1", "", Value::Null).await.1, teams);
+    let all = api.send("GET", "/teams/all?sort=-name", "", Value::Null).await.1;
+    assert_eq!(all, json!([{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}]));
     let some = api.send("GET", "/teams/some?limit=2&sort=-name", "", Value::Null).await.1;
     assert_eq!(some, json!([{"name": "Red"}, {"name": "Green"}]));
 
@@ -1969,7 +2000,7 @@ async fn the_docs_of_pages() {
     let orders = &schemas["AddOrdersBody"]["properties"]["orders"];
     assert_eq!((&orders["minItems"], &orders["maxItems"]), (&json!(1), &json!(3)));
     let kind = &schemas["AddOrdersOrder"]["properties"]["type"];
-    assert_eq!((&kind["minLength"], &kind["maxLength"]), (&json!(1), &json!(10)));
+    assert_eq!((&kind["minLength"], &kind["maxLength"]), (&json!(1), &json!(9)));
     let edit = &schemas["EditOrderBody"]["properties"];
     assert_eq!((&edit["nick"]["maxLength"], edit["type"].get("maxLength")), (&json!(5), None));
 }
@@ -1992,7 +2023,7 @@ fn pages_checks_and_hoops_work() {
         &read(&root, "src/main.rs").replace(MAIN, &main),
     );
     let settings = read(&root, "salvo.toml");
-    let limits = "\n[generate.check]\ntype = { min = 1, max = 10 }\nheading = { max = 9 }\n";
+    let limits = "\n[generate.check]\ntype = { min = 1, max = 10 }\norders = { max = 3 }\nheading = { max = 9 }\n";
     write(root.path(), "salvo.toml", &format!("{settings}{limits}"));
 
     let report = succeed(&root, &generate);
@@ -2066,6 +2097,16 @@ create table only_ids (id uuid primary key default uuidv7());
 create table "order" (id serial primary key, note text);
 create table post_tags (post_id uuid, tag text, primary key (post_id, tag));
 create table secrets (id uuid primary key default uuidv7(), password_hash text not null, name text);
+create table profiles (user_id uuid primary key references users, bio text, name varchar(9) not null);
+create table contacts (id uuid primary key, name varchar(255) not null, "itemName" text, author_id uuid references users);
+create table products (id uuid primary key, name jsonb not null, title varchar(5) not null);
+create table "Odd-Names" (
+    "item-id" uuid, "left" int, "right" int, "authorization" text, self text, "2fa" bool, "a-b" text, a_b text,
+    "名" text, quotes text not null default '''''', "time" time, primary key ("item-id") include ("left")
+);
+create table match (id uuid primary key default uuidv7());
+create table "2020_reports" (id uuid primary key default uuidv7());
+create table hosts (address inet primary key);
 create schema shop;
 create table shop.carts (id uuid primary key default uuidv7(), user_id uuid not null, size real);
 "#;
@@ -2131,18 +2172,19 @@ async fn the_drafts_do_what_one_expects() {
     let left: i64 = sqlx::query_scalar("select count(*) from posts").fetch_one(&pool).await.unwrap();
     assert_eq!(left, 1);
 
-    // Rows of nobody: to read them is open, to change them takes a login.
+    // Rows of nobody, for whoever is logged in.
     let new = json!({"name": "Tea", "price": "1.50"});
     assert_eq!(api("POST", "/product-categories", "", new.clone()).await.0, 401);
     let (status, made) = api("POST", "/product-categories", ANN, new).await;
     assert_eq!((status, &made["id"], &made["double_price"]), (200, &json!(1), &json!("3.00")), "{made}");
     assert_eq!(api("PATCH", "/product-categories/1", "", json!({})).await.0, 401);
     assert_eq!(api("DELETE", "/product-categories/1", "", Value::Null).await.0, 401);
-    assert_eq!(api("GET", "/product-categories?keyword=te", "", Value::Null).await.1["total"], 1);
+    assert_eq!(api("GET", "/product-categories?keyword=te", "", Value::Null).await.0, 401);
+    assert_eq!(api("GET", "/product-categories?keyword=te", BOB, Value::Null).await.1["total"], 1);
     let france = json!({"code": "FR", "name": "France"});
     assert_eq!(api("POST", "/countries", ANN, france.clone()).await.1, france);
     assert_eq!(api("POST", "/countries", ANN, france.clone()).await.0, 409);
-    assert_eq!(api("GET", "/countries/FR", "", Value::Null).await.1, france);
+    assert_eq!(api("GET", "/countries/FR", BOB, Value::Null).await.1, france);
     assert_eq!(api("POST", "/only-ids", ANN, json!({})).await.0, 200);
     assert_eq!(api("POST", "/order", ANN, json!({"note": "n"})).await.1, json!({"id": 1, "note": "n"}));
     assert_eq!(api("POST", "/carts", ANN, json!({"size": 1.5})).await.1["user_id"], ANN);
@@ -2153,6 +2195,38 @@ async fn the_drafts_do_what_one_expects() {
     let secret: String = sqlx::query_scalar(secret).fetch_one(&pool).await.unwrap();
     let row = api("PATCH", &format!("/secrets/{secret}"), ANN, json!({"name": "s"})).await.1;
     assert_eq!(row, json!({"id": secret, "name": "s"}));
+
+    // One row for each user.
+    let profile = api("POST", "/profiles", ANN, json!({"user_id": BOB, "name": "A"})).await;
+    assert_eq!(profile, (200, json!({"user_id": ANN, "bio": null, "name": "A"})));
+    assert_eq!(api("PATCH", "/profiles/mine", ANN, json!({"bio": "b"})).await.1["bio"], "b");
+    assert_eq!(api("GET", "/profiles/mine", BOB, Value::Null).await.0, 404);
+    assert_eq!(api("DELETE", "/profiles/mine", ANN, Value::Null).await.0, 204);
+
+    // Limits come from the settings and from the table, and names stay as they are where they can.
+    let contact = |name: &str| json!({"name": name, "itemName": "i"});
+    let problem = api("POST", "/contacts", ANN, contact(" ")).await.1["error"]["fields"].clone();
+    assert_eq!(problem, json!({"name": "needs 1 to 100 characters"}));
+    let (status, made) = api("POST", "/contacts", ANN, contact("n")).await;
+    assert_eq!((status, &made["itemName"]), (200, &json!("i")), "{made}");
+    let made = api("PATCH", &format!("/contacts/{}", made["id"].as_str().unwrap()), ANN, json!({"itemName": "j"})).await.1;
+    assert_eq!(made["itemName"], "j");
+    let product = json!({"name": {"any": [""]}, "title": "123456"});
+    let problem = api("POST", "/products", ANN, product).await.1["error"]["fields"].clone();
+    assert_eq!(problem, json!({"title": "needs at most 5 characters"}));
+
+    let odd = json!({
+        "left": 1, "right": 2, "authorization": "a", "self_": "s", "n2fa": true, "a_b_2": "-", "a_b": "_", "column": "名",
+        "time": "10:00:00",
+    });
+    let (status, made) = api("POST", "/odd-names", ANN, odd.clone()).await;
+    assert_eq!((status, &made["quotes"]), (200, &json!("''")), "{made}");
+    for (name, value) in odd.as_object().unwrap() {
+        assert_eq!(&made[name], value, "{name}");
+    }
+    assert_eq!(api("GET", "/odd-names?sort=item_id", ANN, Value::Null).await.1["items"], json!([made]));
+    assert_eq!(api("POST", "/match", ANN, json!({})).await.0, 200);
+    assert_eq!(api("POST", "/2020-reports", ANN, json!({})).await.0, 200);
 }
 "##;
 
@@ -2162,8 +2236,9 @@ fn a_table_becomes_an_api() {
     let database = Database::new("drafts", &format!("{SCHEMA}{TABLES}"));
     let url = database.url();
     let root = demo(&[]);
-    let settings =
-        read(&root, "salvo.toml").replace("\"users.email\"", "\"users.email\", \"password_hash\"");
+    let settings = read(&root, "salvo.toml")
+        .replace("\"users.email\"", "\"users.email\", \"password_hash\"")
+        + "\n[generate.check]\nname = { min = 1, max = 100 }\n";
     write(root.path(), "salvo.toml", &settings);
     let draft = |tables: &[&str]| {
         let mut args = vec!["generate", "--database-url", &url];
@@ -2188,9 +2263,15 @@ fn a_table_becomes_an_api() {
         "no primary key of a single column",
     );
     fails(
-        &["posts", "posts"],
+        &["posts", "Posts"],
         (4, "FILE_EXISTS"),
         "queries/posts.toml",
+    );
+    fails(&["posts_pkey"], (1, "NO_TABLE"), "no table posts_pkey");
+    fails(
+        &["hosts"],
+        (1, "NO_KEY"),
+        "the primary key `address` of hosts is INET",
     );
     // What is wrong elsewhere also keeps the draft from being written.
     write(root.path(), "queries/bad.toml", "[x]\nsql = 'select 1'\n");
@@ -2205,6 +2286,12 @@ fn a_table_becomes_an_api() {
         "order",
         "secrets",
         "shop.carts",
+        "profiles",
+        "contacts",
+        "products",
+        "Odd-Names",
+        "match",
+        "2020_reports",
     ];
     let (exit, report) = draft(&tables);
     assert_eq!(exit, 0, "{report:#}");
@@ -2216,25 +2303,27 @@ fn a_table_becomes_an_api() {
             .contains("change what does not fit")
     );
     let queries = report["queries"].as_array().unwrap();
-    assert_eq!(
-        queries.len(),
-        7 * 5 - 2,
-        "no way to create a secret or to change an id"
-    );
+    // No way to create a secret, to change a row that only has an id, or to list one's only
+    // profile.
+    assert_eq!(queries.len(), 13 * 5 - 5);
     let is_open = |query: &&serde_json::Value| query["login"] == false;
-    let open: Vec<_> = queries.iter().filter(is_open).collect();
-    assert!(
-        open.iter()
-            .all(|query| query["route"].to_string().contains("GET ")),
-        "{open:#?}"
-    );
-    assert_eq!(open.len(), 10);
+    assert_eq!(queries.iter().find(is_open), None);
     let posts = read(&root, "queries/posts.toml");
     assert!(posts.contains("# `area` is INT4RANGE"), "{posts}");
     assert!(!posts.contains("Every user who is logged in"));
     assert!(
         read(&root, "queries/order.toml")
-            .contains("# Every user who is logged in may change these rows")
+            .contains("# Every user who is logged in may read and change all of these rows")
+    );
+    let contacts = read(&root, "queries/contacts.toml");
+    assert!(
+        contacts
+            .contains("# If `author_id` does (it refers to users), add `author_id = \"login\"`")
+    );
+    assert!(!contacts.contains("check."), "{contacts}");
+    assert!(
+        read(&root, "queries/products.toml")
+            .contains("\ncheck.name = {}\ncheck.title = { max = 5 }\n")
     );
     fails(
         &["posts"],

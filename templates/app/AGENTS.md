@@ -9,7 +9,7 @@ This project uses the salvo CLI (`cargo install salvo-cli`), start with `salvo -
 1. If the tables change, add `migrations/<next number>_<name>.sql` and apply it with `cargo run -- migrate`. Never edit
    a migration that others may have applied.
 2. For a new table, `salvo generate --table <name>` writes `queries/<name>.toml` with routes to list, get, create,
-   change and delete rows. Then make it fit.
+   change and delete rows. Read the comments at its top, they say who may do that, and make it fit.
 3. Write the SQL and its route in `queries/<name>.toml`. `salvo generate --help` explains every key, for example for
    pages, sorting and what a request may contain. `salvo generate --examples` has queries to copy for joins, for lists
    of objects in requests and answers, and for creating, changing, upserting or deleting many rows at once. Prefer one

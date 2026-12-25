@@ -85,8 +85,10 @@ create table posts (
 salvo generate --table posts    # writes queries/posts.toml, and the code for it
 ```
 
-That is an API already: list, get, create, change and delete posts, where everyone sees only their own. From now on
-`queries/posts.toml` is yours. Change it, for example so that all posts are public and can be sorted:
+That is an API already: list, get, create, change and delete posts, where everyone sees only their own. That is because
+of `user_id`, see [What clients can send and see](#what-clients-can-send-and-see). A table without such a column gets
+routes that need a login, and a comment about who can do what. From now on `queries/posts.toml` is yours. Change it, for
+example so that all posts are public and can be sorted:
 
 ```toml
 [list_posts]
@@ -161,7 +163,9 @@ Building the project needs no database.
   `page = { size = 50, max = 500 }` says something else.
 - `sort` names the columns that clients can sort by, up and down. Anything else answers 400. The first one is the
   default, and the others end with it, so start with something unique. Give each an index together with it, here
-  `create index on posts (title, id)`: every order is a statement of its own, so Postgres can use it.
+  `create index on posts (title, id)`: every order is a statement of its own, so Postgres can use it, up and down.
+  A column that can be null comes last both ways, and to go down it needs a second index:
+  `create index on posts (stars desc nulls last, id desc)`.
 - Counting takes a second query, but only when the page does not tell the total itself. For a list with millions of
   rows, or one that grows while people scroll, let the client send the last id that it has instead. That is
   `older_posts` in `salvo generate --examples`.
@@ -278,8 +282,8 @@ sql = "delete from users where id = :id"
 ```
 
 `check` says what a value may be: `min` and `max` are characters in a text, items in a list, or the value of a number.
-A text that needs a character needs one that is not a space. What is wrong comes back by field, all at once, so that a
-form can show it:
+For the `min` of a text, spaces at its ends do not count. What is wrong comes back by field, all at once, so that a form
+can show it:
 
 ```toml
 [create_posts]
@@ -292,8 +296,9 @@ check.posts.title = { min = 1, max = 200 } # a field of each object
 {"error": {"code": "INVALID_VALUE", "message": "…", "fields": {"posts.3.title": "needs 1 to 200 characters"}}}
 ```
 
-`[generate.check]` in `salvo.toml` does this for the body of every request that has a field with the name. The limits are
-in the API docs too.
+`[generate.check]` in `salvo.toml` does this for the body of every request that has a field with the name. A query can
+change it for itself: `check.title = { max = 50 }` keeps the `min` from there, and `check.title = {}` turns both off. The
+limits are in the API docs too, except those of a `numeric`, which is text in JSON.
 
 ### API docs
 

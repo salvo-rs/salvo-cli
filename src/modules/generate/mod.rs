@@ -44,9 +44,10 @@ const SALVO_VERSIONS: &str = ">=2.0.0-rc.3, <3";
 
 pub const EXAMPLES: &str = include_str!("examples.toml");
 
-const HELP: &str = r#"For a new table, `salvo generate --table users` writes `queries/users.toml` with five
-routes: list, get, create, update and delete. It follows the settings below, so set those up first. Then change the file
-as you like, and run `salvo generate` after every change.
+const HELP: &str = r#"For a new table, `salvo generate --table posts` writes `queries/posts.toml` with five
+routes: list, get, create, update and delete. It follows the settings below, so set those up first: a column under
+[generate.params], such as `user_id`, says whose a row is, and without one every user who is logged in can do all of it.
+Then change the file as you like, and run `salvo generate` after every change.
 
 Each file in `queries/` becomes one Rust module. In `queries/users.toml`:
 
@@ -114,8 +115,9 @@ Keys:
            ?sort=-name, which is descending. The first is the default, and the others end with it, so start with
            something unique. It writes the `order by`, null comes last. For "page" and "many".
   check    What the client may send, else the route answers 400 and names the field. `check.title = { min = 1, max = 200 }`
-           is about the characters in a text, the items in a list, or the value of a number. In a list of objects,
-           `check.posts.max = 100` is for the list and `check.posts.title = { max = 200 }` for a field.
+           is about the characters in a text (for `min` without spaces at its ends), the items in a list, or the
+           value of a number. In a list of objects, `check.posts.max = 100` is for the list and
+           `check.posts.title = { max = 200 }` for a field.
   route    Method and path. Parameters come from the path, then from the query string (GET, DELETE)
            or the JSON body (POST, PUT, PATCH). Without a route there is only a query function.
   summary  What it does, for the function and the API docs.
@@ -157,7 +159,8 @@ Settings in salvo.toml, all optional:
   user_id = "login"
   tenant_id = "crate::auth::tenant_id"
 
-  # `check` for the body of every request that has such a field. `check.title = {}` in a query turns it off there.
+  # `check` for the body of every request that has such a field. In a query, `check.title = { max = 50 }` changes
+  # only the `max` for it, and `check.title = {}` turns both off.
   [generate.check]
   title = { min = 1, max = 200 }"#;
 
@@ -430,6 +433,7 @@ async fn drafts(
     let context = draft::Context {
         private: &config.generate.private,
         params: config.generate.params.keys().map(String::as_str).collect(),
+        checks: &config.generate.check,
         has_login: config.generate.login.is_some() || config.modules.contains_key("jwt-auth"),
     };
     let mut database = Database::connect(url).await?;

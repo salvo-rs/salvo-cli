@@ -93,6 +93,8 @@ pub struct Clauses {
     /// `for update`
     pub lock: Option<usize>,
     pub returning: Option<usize>,
+    /// The semicolon at the end, which only comments follow.
+    pub end: Option<usize>,
 }
 
 impl Clauses {
@@ -119,7 +121,12 @@ impl Clauses {
             }
             let is = |words: &[&str]| words.iter().any(|word| token.is_word(word));
             let is_order = || next(&tokens, at + 1).is_some_and(|at| tokens[at].is_word("by"));
+            let is_last = || {
+                let mut rest = tokens[at..].iter();
+                rest.all(|token| token.text == ";" || token.kind == Kind::Space)
+            };
             let clause = match () {
+                () if token.text == ";" && is_last() => &mut clauses.end,
                 () if is(&["order"]) && is_order() => &mut clauses.order,
                 () if is(&["limit", "offset", "fetch"]) => &mut clauses.limit,
                 () if is(&["for"]) => &mut clauses.lock,
@@ -1221,6 +1228,9 @@ mod tests {
         ] {
             assert_eq!(find(source), found(expected), "{source}");
         }
+        let end = |source: &str| Clauses::find(source).unwrap().end;
+        assert_eq!(end("select ';' ; -- the end;\n ;"), Some(11));
+        assert_eq!(end("select 1; select 2"), None);
         let two = "select 1 order by 1 limit 2 offset 3";
         assert_eq!(Clauses::find(two).unwrap().limit, two.find("limit"));
     }

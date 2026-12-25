@@ -236,9 +236,15 @@ fn set_limits(query: &Query, params: &mut [Field]) -> Result<(), String> {
         if limits.is_none() {
             return Ok(());
         }
-        limits
-            .check(&field.ty)
-            .map_err(|problem| format!("check.{name}: {problem}"))
+        limits.check(&field.ty).map_err(|problem| {
+            let mut text = format!("check.{name}: {problem}");
+            if query.default_checks.contains(name) {
+                text.push_str(&format!(
+                    ". This is from [generate.check] in salvo.toml, and `check.{name} = {{}}` turns it off here"
+                ));
+            }
+            text
+        })
     };
     for (param, field) in query.sql.params.iter().zip(params) {
         set(&param.name, field)?;
@@ -265,6 +271,12 @@ fn orders(query: &Query, leaves: &[Leaf]) -> Result<Vec<Order>, String> {
                 key.column
             )
         })?;
+        if let Content::Rows(_) = leaf.content {
+            return Err(format!(
+                "sort has `{}`, but that is a list of rows",
+                key.column
+            ));
+        }
         let name = leaf.column.replace('"', "\"\"");
         // Postgres would put null first in descending order.
         let last = if leaf.is_optional(false) {

@@ -803,13 +803,14 @@ fn write_summary(code: &mut String, query: &Query) {
 /// The method that runs the SQL.
 fn write_function(code: &mut String, typed: &Typed) {
     let argument = match typed.params.as_slice() {
-        [] => String::new(),
-        [field] if !typed.takes_struct() => format!(
+        // The order that the client chooses is in there, too.
+        _ if typed.takes_struct() => format!(", params: &{}Params", typed.type_name()),
+        [field] => format!(
             ", {}: {}",
             argument_name(field),
             field.ty.borrowed(field.optional)
         ),
-        _ => format!(", params: &{}Params", typed.type_name()),
+        _ => String::new(),
     };
     let (call, returns, fetch) = match typed.query.returns {
         Some(Returns::One) => (
@@ -1082,8 +1083,8 @@ fn write_handler(
     };
     let params = typed.query.sql.params.iter().zip(&typed.params);
     let argument = match typed.params.as_slice() {
-        [] => String::new(),
-        [field] if !typed.takes_struct() => {
+        _ if typed.takes_struct() => ", &params".to_owned(),
+        [field] => {
             let name = &typed.query.sql.params[0].name;
             let owned = value(name, field);
             // Only here the target type is a reference, which says too little about what to parse.
@@ -1097,7 +1098,7 @@ fn write_handler(
             };
             format!(", {}", field.ty.borrow(&owned, field.optional))
         }
-        _ => ", &params".to_owned(),
+        _ => String::new(),
     };
     if typed.takes_struct() && !typed.client_sends_all() {
         let _ = writeln!(code, "    let params = {}Params {{", typed.type_name());
